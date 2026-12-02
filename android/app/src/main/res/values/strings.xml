@@ -1,3 +1,9 @@
 <resources>
     <string name="app_name">TimeLock</string>
+    <string name="accessibility_service_label">TimeLock Smart Content &amp; App Guard</string>
+    <string name="accessibility_service_summary">Blocks Reels/Shorts, enables YouTube Study-Only mode, filters browser URLs, and hardens Strict Mode.</string>
+    <string name="accessibility_service_description">TimeLock uses Accessibility strictly on-device to block Instagram Reels, YouTube Shorts, and Snapchat Spotlight; enforce YouTube Study-Only keywords; block distracting browser domains; detect 15-minute continuous scrolling; and prevent bypassing Strict Mode via Android Settings. No personal content is transmitted off-device.</string>
+    <string name="notification_listener_label">TimeLock Noisy App Tracker</string>
+    <string name="device_admin_label">TimeLock Uninstall Guard</string>
+    <string name="device_admin_description">Prevents impulsive uninstallation of TimeLock while Strict Mode or an active focus schedule is enforced.</string>
 </resources>
