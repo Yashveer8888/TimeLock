@@ -54,11 +54,7 @@ const AppLimitRow: React.FC<AppLimitRowProps> = React.memo(({
         Used today: {formatDurationMs(usedMs)}
         {rule
           ? ` • Cap ${rule.dailyLimitMinutes}m${
-              isQuotaLockedToday
-                ? ' • QUOTA REACHED'
-                : rule.mindfulFrictionEnabled
-                ? ' • Friction'
-                : ''
+              isQuotaLockedToday ? ' • QUOTA REACHED' : ''
             }`
           : ''}
       </Text>
@@ -110,7 +106,6 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
   );
   const [editingApp, setEditingApp] = useState<InstalledApp | null>(null);
   const [limitInput, setLimitInput] = useState('30');
-  const [mindfulEnabled, setMindfulEnabled] = useState(true);
 
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [groupName, setGroupName] = useState('Social Media Bundle');
@@ -159,7 +154,6 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
       const existing = limitMap.get(app.packageName);
       setEditingApp(app);
       setLimitInput(String(existing?.dailyLimitMinutes ?? 30));
-      setMindfulEnabled(existing?.mindfulFrictionEnabled ?? true);
     },
     [limitMap],
   );
@@ -207,7 +201,7 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
         packageName: targetApp.packageName,
         appName: targetApp.appName,
         dailyLimitMinutes: mins,
-        mindfulFrictionEnabled: mindfulEnabled,
+        mindfulFrictionEnabled: false,
         enabled: true,
       };
       return {
@@ -575,20 +569,9 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
               style={styles.searchInput}
             />
 
-            <View style={styles.rowBetween}>
-              <View style={styles.flexOne}>
-                <Text style={styles.switchTitle}>5s Mindful Friction Pause</Text>
-                <Text style={styles.cardDesc}>
-                  Show breathing prompt + 5/10/15m session selector before open.
-                </Text>
-              </View>
-              <Switch
-                value={mindfulEnabled}
-                onValueChange={setMindfulEnabled}
-                trackColor={{ false: COLORS.border, true: COLORS.primaryMuted }}
-                thumbColor={mindfulEnabled ? COLORS.primary : COLORS.textSecondary}
-              />
-            </View>
+            <Text style={styles.cardDesc}>
+              Blocks this app with the full-screen focus shield as soon as its daily limit completes.
+            </Text>
 
             <View style={styles.modalActions}>
               {editingApp &&
@@ -910,11 +893,6 @@ const styles = StyleSheet.create({
     color: COLORS.textSecondary,
     fontSize: 12,
     fontWeight: '600',
-  },
-  switchTitle: {
-    color: COLORS.textPrimary,
-    fontSize: 14,
-    fontWeight: '700',
   },
   modalActions: {
     flexDirection: 'row',

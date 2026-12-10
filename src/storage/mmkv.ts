@@ -15,6 +15,7 @@ const STORAGE_KEYS = {
   INSTALLED_APPS_CACHE: 'timelock.installed_apps_cache.v1',
   LAST_NATIVE_SYNC_MS: 'timelock.last_native_sync_ms.v1',
   ONBOARDING_COMPLETED: 'timelock.onboarding_completed.v1',
+  CLEAN_TRIGGER_MIGRATION_V1: 'timelock.migration.clean_triggers.v1',
 } as const;
 
 export const DEFAULT_WHITELISTED_PACKAGES: string[] = [
@@ -90,10 +91,10 @@ export function createDefaultRulesBundle(): TimeLockRulesBundle {
       youtubeStudyOnly: false,
       studyKeywords: [...DEFAULT_STUDY_KEYWORDS],
       whitelistedChannels: [],
-      browserBlockerEnabled: true,
+      browserBlockerEnabled: false,
       blockedDomains: [...DEFAULT_BLOCKED_DOMAINS],
       blockedKeywords: ['casino', 'betting', 'nsfw', 'porn'],
-      scrollRealityCheckMinutes: 15,
+      scrollRealityCheckMinutes: 0,
     },
     strictMode: {
       enabled: false,
@@ -141,14 +142,42 @@ function writeJson<T>(key: string, value: T): void {
   mmkvStorage.set(key, JSON.stringify(value));
 }
 
+function migrateCleanTriggerDefaultsOnce(
+  bundle: TimeLockRulesBundle,
+  persistIfChanged: boolean,
+): TimeLockRulesBundle {
+  if (mmkvStorage.getBoolean(STORAGE_KEYS.CLEAN_TRIGGER_MIGRATION_V1)) {
+    return bundle;
+  }
+  mmkvStorage.set(STORAGE_KEYS.CLEAN_TRIGGER_MIGRATION_V1, true);
+  if (
+    !bundle.contentFilter.browserBlockerEnabled &&
+    bundle.contentFilter.scrollRealityCheckMinutes === 0
+  ) {
+    return bundle;
+  }
+  const migrated: TimeLockRulesBundle = {
+    ...bundle,
+    contentFilter: {
+      ...bundle.contentFilter,
+      browserBlockerEnabled: false,
+      scrollRealityCheckMinutes: 0,
+    },
+  };
+  if (persistIfChanged) {
+    writeJson(STORAGE_KEYS.RULES_BUNDLE, migrated);
+  }
+  return migrated;
+}
+
 export const TimeLockStorage = {
   getRulesBundle(): TimeLockRulesBundle {
     const saved = readJson<Partial<TimeLockRulesBundle>>(STORAGE_KEYS.RULES_BUNDLE);
     const defaults = createDefaultRulesBundle();
     if (!saved) {
-      return defaults;
+      return migrateCleanTriggerDefaultsOnce(defaults, false);
     }
-    return {
+    const merged: TimeLockRulesBundle = {
       ...defaults,
       ...saved,
       whitelist: { ...defaults.whitelist, ...saved.whitelist },
@@ -159,6 +188,7 @@ export const TimeLockStorage = {
       dailyGoal: { ...defaults.dailyGoal, ...saved.dailyGoal },
       pomodoro: { ...defaults.pomodoro, ...saved.pomodoro },
     };
+    return migrateCleanTriggerDefaultsOnce(merged, true);
   },
 
   async saveAndSyncRules(
@@ -202,12 +232,13 @@ export const TimeLockStorage = {
     if (nativeSnapshot.lastSyncedAtMs > 0 && nativeSnapshot.rulesJson) {
       try {
         const parsed = JSON.parse(nativeSnapshot.rulesJson) as TimeLockRulesBundle;
-        writeJson(STORAGE_KEYS.RULES_BUNDLE, parsed);
+        const migrated = migrateCleanTriggerDefaultsOnce(parsed, true);
+        writeJson(STORAGE_KEYS.RULES_BUNDLE, migrated);
         mmkvStorage.set(
           STORAGE_KEYS.LAST_NATIVE_SYNC_MS,
           nativeSnapshot.lastSyncedAtMs,
         );
-        return parsed;
+        return migrated;
       } catch {
         return localBundle;
       }

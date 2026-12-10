@@ -23,6 +23,10 @@ class PrefsStore(context: Context) {
     private val prefs: SharedPreferences =
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    init {
+        ensureCleanDefaultsMigration()
+    }
+
     data class SyncResult(
         val success: Boolean,
         val strictModeRejected: Boolean,
@@ -192,6 +196,8 @@ class PrefsStore(context: Context) {
             .putBoolean(KEY_STRICT_ENABLED, false)
             .putLong(KEY_STRICT_LOCK_UNTIL_MS, 0L)
             .putLong(KEY_STRICT_COOLDOWN_UNTIL_MS, 0L)
+            .putLong(KEY_TAMPER_LOCK_UNTIL_MS, 0L)
+            .putLong(KEY_TAMPER_OFFSET_MS, 0L)
             .putString(KEY_RULES_BUNDLE_JSON, current.toString())
             .putLong(KEY_LAST_RULES_SYNC_MS, nowMs)
             .apply()
@@ -350,7 +356,13 @@ class PrefsStore(context: Context) {
             return false
         }
 
-        val expectedWall = prevWall + (elapsedRealtimeMs - prevElapsed)
+        val elapsedDelta = elapsedRealtimeMs - prevElapsed
+        if (elapsedDelta > MAX_TAMPER_CHECKPOINT_GAP_MS) {
+            updateTimeCheckpoint(wallClockMs, elapsedRealtimeMs)
+            return false
+        }
+
+        val expectedWall = prevWall + elapsedDelta
         val driftMs = abs(wallClockMs - expectedWall)
         val tampered = driftMs > TIME_DRIFT_TOLERANCE_MS
         if (tampered) {
@@ -762,7 +774,7 @@ class PrefsStore(context: Context) {
             days.add(daysArr.optInt(i))
         }
         if (days.isEmpty()) return false
-        if (startMin == endMin) return days.contains(dayOfWeek)
+        if (startMin == endMin) return false
         return if (startMin < endMin) {
             days.contains(dayOfWeek) && nowMin in startMin until endMin
         } else {
@@ -808,10 +820,10 @@ class PrefsStore(context: Context) {
                     .put("youtubeStudyOnly", false)
                     .put("studyKeywords", JSONArray())
                     .put("whitelistedChannels", JSONArray())
-                    .put("browserBlockerEnabled", true)
+                    .put("browserBlockerEnabled", false)
                     .put("blockedDomains", JSONArray())
                     .put("blockedKeywords", JSONArray())
-                    .put("scrollRealityCheckMinutes", 15)
+                    .put("scrollRealityCheckMinutes", 0)
             )
             put(
                 "strictMode",
@@ -829,12 +841,49 @@ class PrefsStore(context: Context) {
         }.toString()
     }
 
+    @Synchronized
+    private fun ensureCleanDefaultsMigration() {
+        if (prefs.getBoolean(KEY_CLEAN_TRIGGERS_MIGRATED_V1, false)) return
+        val editor = prefs.edit()
+        val rawBundle = prefs.getString(KEY_RULES_BUNDLE_JSON, null)
+        var migratedContent = false
+        if (rawBundle != null) {
+            val root = runCatching { JSONObject(rawBundle) }.getOrNull()
+            val cf = root?.optJSONObject("contentFilter")
+            if (cf != null) {
+                cf.put("browserBlockerEnabled", false)
+                cf.put("scrollRealityCheckMinutes", 0)
+                root.put("contentFilter", cf)
+                editor.putString(KEY_RULES_BUNDLE_JSON, root.toString())
+                editor.putString(KEY_CONTENT_FILTER_JSON, cf.toString())
+                migratedContent = true
+            }
+        }
+        if (!migratedContent) {
+            prefs.getString(KEY_CONTENT_FILTER_JSON, null)?.let { cfRaw ->
+                val cf = runCatching { JSONObject(cfRaw) }.getOrNull()
+                if (cf != null) {
+                    cf.put("browserBlockerEnabled", false)
+                    cf.put("scrollRealityCheckMinutes", 0)
+                    editor.putString(KEY_CONTENT_FILTER_JSON, cf.toString())
+                }
+            }
+        }
+        editor
+            .putLong(KEY_TAMPER_LOCK_UNTIL_MS, 0L)
+            .putLong(KEY_TAMPER_OFFSET_MS, 0L)
+            .putBoolean(KEY_CLEAN_TRIGGERS_MIGRATED_V1, true)
+            .apply()
+    }
+
     companion object {
         const val PREFS_NAME = "timelock_prefs"
         const val ACTION_RULES_UPDATED = "com.timelock.ACTION_RULES_UPDATED"
 
         private const val EMERGENCY_BREAK_DURATION_MS = 5 * 60_000L
-        private const val TIME_DRIFT_TOLERANCE_MS = 120_000L
+        private const val TIME_DRIFT_TOLERANCE_MS = 5 * 60_000L
+        private const val MAX_TAMPER_CHECKPOINT_GAP_MS = 6 * 3600_000L
+        private const val KEY_CLEAN_TRIGGERS_MIGRATED_V1 = "clean_triggers_migrated_v1"
 
         private const val KEY_RULES_BUNDLE_JSON = "rules_bundle_json"
         private const val KEY_LAST_RULES_SYNC_MS = "last_rules_sync_ms"

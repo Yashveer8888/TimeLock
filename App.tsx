@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import {
   Animated,
   Easing,
@@ -119,16 +119,6 @@ function TimeLockShell() {
   );
 
   const openPermissions = useCallback(() => setShowPermissions(true), []);
-
-  useEffect(() => {
-    const navSub = TimeLockBridge.subscribe('onNavigateToHomeTab', () => {
-      setShowPermissions(false);
-      setActiveTab('home');
-    });
-    return () => {
-      navSub.remove();
-    };
-  }, []);
 
   return (
     <View

@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -20,12 +21,11 @@ import java.util.Locale
 
 /**
  * Accessibility-powered smart distraction blocker & strict anti-bypass guard:
- * - Blocks Instagram Reels, YouTube Shorts, and Snapchat Spotlight via GLOBAL_ACTION_BACK
- * - Enforces YouTube Study-Only mode using video titles/channels vs study keywords & whitelisted channels
- * - Filters browser address bars (Chrome, Brave, Edge, Firefox, Opera, DuckDuckGo) against blocked domains/keywords
- * - Triggers floating 15-minute In-App Scroll Reality Check pill
  * - Guards Android Settings (App Info, Accessibility, Device Admin, Uninstall, Date/Time) during Strict Mode
- * - Blocks Split-Screen & Floating Window bypass attempts
+ * - Blocks Split-Screen & Floating Window bypass attempts during Strict Mode
+ * - Enforces Website / URL blocking in mobile browsers when enabled
+ * - Enforces YouTube Education Filter (study keywords + favourite channels) when enabled
+ * - Closes Instagram Reels, YouTube Shorts, and Snapchat Spotlight silently via GLOBAL_ACTION_BACK
  */
 class SmartAccessibilityService : AccessibilityService() {
 
@@ -42,12 +42,6 @@ class SmartAccessibilityService : AccessibilityService() {
     private var lastContentBlockMs = 0L
     private var lastSettingsGuardMs = 0L
 
-    // Continuous scroll tracking state
-    private var activeScrollPkg: String? = null
-    private var scrollSessionStartMs = 0L
-    private var lastScrollEventMs = 0L
-    private var lastScrollWarningMs = 0L
-
     // Timed short-video quota state (Reels / Shorts / Spotlight)
     @Volatile
     private var defaultLauncherPkg: String? = null
@@ -62,7 +56,6 @@ class SmartAccessibilityService : AccessibilityService() {
     @Volatile
     private var activeShortLimitMins: Int = 0
     private var lastShortTickMs: Long = 0L
-    private var lastShortOverlayMs: Long = 0L
 
     private val shortVideoTickRunnable = object : Runnable {
         override fun run() {
@@ -129,7 +122,6 @@ class SmartAccessibilityService : AccessibilityService() {
         if (pkg == packageName) return
 
         val nowMs = System.currentTimeMillis()
-        val eventType = event.eventType
 
         // 1. Strict Mode Settings / Uninstall / Date-Time Guard (always enforced even during emergency break)
         if (prefsStore.isStrictModeLocked(nowMs) && SETTINGS_AND_INSTALLER_PACKAGES.contains(pkg)) {
@@ -138,19 +130,14 @@ class SmartAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 2. Split-Screen & Floating Multi-Window Guard
-        if (prefsStore.isSplitScreenBlocked()) {
+        // 2. Split-Screen & Floating Multi-Window Guard (only when Strict Mode is ON)
+        if (prefsStore.isStrictModeLocked(nowMs) && prefsStore.isSplitScreenBlocked()) {
             if (checkAndBlockMultiWindowBypass(nowMs)) {
                 return
             }
         }
 
-        // 3. In-App Scroll Reality Check
-        if (eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED && SCROLL_TRACKED_PACKAGES.contains(pkg)) {
-            handleScrollRealityCheck(pkg, nowMs)
-        }
-
-        // Pause content filtering while once-a-day 5-min emergency break is active
+        // Pause short-video enforcement while once-a-day 5-min emergency break is active
         if (prefsStore.isEmergencyBreakActive(nowMs)) {
             return
         }
@@ -238,28 +225,19 @@ class SmartAccessibilityService : AccessibilityService() {
     private fun performCleanAppExitToHome(targetPkg: String) {
         stopShortVideoTracking()
         shortVideoHandler.post {
-            performGlobalAction(GLOBAL_ACTION_BACK)
+            val cur0 = activeRootPackageName()
+            if (cur0 == null || (cur0 != packageName && !isLauncherPackage(cur0))) {
+                performGlobalAction(GLOBAL_ACTION_BACK)
+            }
             shortVideoHandler.postDelayed({
                 val cur1 = activeRootPackageName()
                 if (targetPkg.isNotEmpty() && cur1 == targetPkg) {
                     performGlobalAction(GLOBAL_ACTION_BACK)
                 }
                 shortVideoHandler.postDelayed({
-                    val cur2 = activeRootPackageName()
-                    val onHomeAlready = cur2 != null &&
-                        (cur2 == defaultLauncherPkg ||
-                            cur2.contains("launcher", ignoreCase = true) ||
-                            cur2.contains("home", ignoreCase = true))
-                    if (targetPkg.isEmpty() || cur2 == targetPkg || !onHomeAlready) {
-                        // First send HOME so blocked app drops out of foreground cleanly,
-                        // then open TimeLock's Home/Focus dashboard right in front.
-                        performGlobalAction(GLOBAL_ACTION_HOME)
-                    }
-                    shortVideoHandler.postDelayed({
-                        OverlayManager.launchTimeLockHome(this@SmartAccessibilityService)
-                    }, 50L)
-                }, 130L)
-            }, 120L)
+                    performGlobalAction(GLOBAL_ACTION_HOME)
+                }, 110L)
+            }, 110L)
         }
     }
 
@@ -349,28 +327,12 @@ class SmartAccessibilityService : AccessibilityService() {
     }
 
     private fun blockExhaustedShortVideo(
-        pkg: String,
-        displayName: String,
-        limitMinutes: Int,
+        @Suppress("UNUSED_PARAMETER") pkg: String,
+        @Suppress("UNUSED_PARAMETER") displayName: String,
+        @Suppress("UNUSED_PARAMETER") limitMinutes: Int,
         nowMs: Long
     ) {
         triggerInstantBack(nowMs)
-        if (nowMs - lastShortOverlayMs >= CONTENT_BLOCK_COOLDOWN_MS) {
-            lastShortOverlayMs = nowMs
-            overlayManager.show(
-                OverlayManager.OverlayRequest(
-                    mode = OverlayManager.Mode.HARD_LOCK,
-                    packageName = pkg,
-                    appName = displayName,
-                    title = "$displayName Limit Reached",
-                    subtitle = "Your ${limitMinutes}m daily quota for $displayName is complete today and locked until tomorrow.",
-                    badgeText = "SHORT VIDEO LIMIT",
-                    usageSummaryText = "Used today: ${limitMinutes}m / ${limitMinutes}m",
-                    allowEmergencyBreak = true,
-                    navigateHomeOnClose = false
-                )
-            )
-        }
     }
 
     private fun isInstagramReelsActive(root: AccessibilityNodeInfo): Boolean {
@@ -418,7 +380,7 @@ class SmartAccessibilityService : AccessibilityService() {
         return hasSelectedNodeWithText(root, "spotlight")
     }
 
-    // ---- YouTube Study-Only Mode ----
+    // ---- YouTube Education Filter & Favourite Channels ----
 
     private fun enforceYouTubeStudyOnly(root: AccessibilityNodeInfo, nowMs: Long) {
         if (nowMs - lastContentBlockMs < CONTENT_BLOCK_COOLDOWN_MS) return
@@ -427,8 +389,8 @@ class SmartAccessibilityService : AccessibilityService() {
         val channels = filterConfig.whitelistedChannels
         if (keywords.isEmpty() && channels.isEmpty()) return
 
-        // Check active search box when user is viewing results (not currently typing)
-        val searchText = findFirstTextByViewIds(
+        // Check active search box once user submits a query (not actively typing)
+        val searchText = findFirstTextOrDescByViewIds(
             root,
             listOf("com.google.android.youtube:id/search_edit_text")
         )
@@ -441,13 +403,13 @@ class SmartAccessibilityService : AccessibilityService() {
             if (!matchesAnyTerm(combinedSearch, keywords) && !matchesAnyTerm(combinedSearch, channels)) {
                 blockYouTubeWithNotice(
                     nowMs = nowMs,
-                    reason = "Search query \"$searchText\" doesn't match your study keywords."
+                    reason = "Search \"$searchText\" does not match your education topics or favourite channels."
                 )
                 return
             }
         }
 
-        // Check currently open watch player video title & channel
+        // Check currently open watch player title and channel metadata
         val isPlayerVisible = hasAnyVisibleViewId(
             root,
             listOf(
@@ -458,7 +420,7 @@ class SmartAccessibilityService : AccessibilityService() {
         )
         if (!isPlayerVisible) return
 
-        val videoTitle = findFirstTextByViewIds(
+        val videoTitle = findFirstTextOrDescByViewIds(
             root,
             listOf(
                 "com.google.android.youtube:id/video_title",
@@ -466,27 +428,42 @@ class SmartAccessibilityService : AccessibilityService() {
                 "com.google.android.youtube:id/title"
             )
         )
-        val channelName = findFirstTextByViewIds(
+        var channelName = findFirstTextOrDescByViewIds(
             root,
             listOf(
                 "com.google.android.youtube:id/channel_name",
                 "com.google.android.youtube:id/owner_text",
-                "com.google.android.youtube:id/channel_title"
+                "com.google.android.youtube:id/channel_title",
+                "com.google.android.youtube:id/channel_navigation_button"
             )
         )
+        if (channelName.isBlank()) {
+            channelName = findContainerSummaryByViewIds(
+                root,
+                listOf(
+                    "com.google.android.youtube:id/watch_metadata",
+                    "com.google.android.youtube:id/slim_video_information",
+                    "com.google.android.youtube:id/video_metadata_layout"
+                )
+            )
+        }
 
         if (videoTitle.isBlank() && channelName.isBlank()) return
 
         val lowerTitle = videoTitle.lowercase(Locale.US)
         val lowerChannel = channelName.lowercase(Locale.US)
-        val allowedByChannel = channels.any { lowerChannel.contains(it) }
-        val allowedByKeyword = keywords.any { lowerTitle.contains(it) || lowerChannel.contains(it) }
+        val allowedByChannel = channels.any { ch ->
+            lowerChannel.contains(ch) || lowerTitle.contains(ch)
+        }
+        val allowedByKeyword = keywords.any { kw ->
+            lowerTitle.contains(kw) || lowerChannel.contains(kw)
+        }
 
         if (!allowedByChannel && !allowedByKeyword) {
             val label = videoTitle.ifBlank { channelName }
             blockYouTubeWithNotice(
                 nowMs = nowMs,
-                reason = "\"$label\" does not match your study keywords or whitelisted channels."
+                reason = "\"$label\" is not an educational topic or favourite channel."
             )
         }
     }
@@ -499,16 +476,16 @@ class SmartAccessibilityService : AccessibilityService() {
                 mode = OverlayManager.Mode.HARD_LOCK,
                 packageName = YOUTUBE_PKG,
                 appName = "YouTube",
-                title = "YouTube Study-Only Mode",
+                title = "YouTube Education Filter",
                 subtitle = reason,
-                badgeText = "STUDY FILTER",
+                badgeText = "EDUCATION FILTER",
                 allowEmergencyBreak = true,
                 navigateHomeOnClose = false
             )
         )
     }
 
-    // ---- Browser URL & Keyword Blocker ----
+    // ---- Website / URL & Keyword Blocker ----
 
     private fun enforceBrowserUrlFilter(pkg: String, root: AccessibilityNodeInfo, nowMs: Long) {
         if (nowMs - lastContentBlockMs < CONTENT_BLOCK_COOLDOWN_MS) return
@@ -534,10 +511,13 @@ class SmartAccessibilityService : AccessibilityService() {
             .removePrefix("http://")
             .removePrefix("www.")
 
-        val hostOnly = normalized.substringBefore('/').substringBefore('?')
+        val hostOnly = normalized.substringBefore('/').substringBefore('?').substringBefore('#')
 
         val matchedDomain = filterConfig.blockedDomains.firstOrNull { domain ->
-            hostOnly == domain || hostOnly.endsWith(".$domain") || normalized.startsWith(domain) || normalized.contains(domain)
+            hostOnly == domain ||
+                hostOnly.endsWith(".$domain") ||
+                normalized.startsWith(domain) ||
+                (domain.contains('/') && normalized.contains(domain))
         }
 
         val matchedKeyword = if (matchedDomain == null) {
@@ -554,38 +534,13 @@ class SmartAccessibilityService : AccessibilityService() {
                 mode = OverlayManager.Mode.HARD_LOCK,
                 packageName = pkg,
                 appName = "Browser",
-                title = "Distracting Site Blocked",
-                subtitle = "Access matching \"$trigger\" is blocked by TimeLock web filter.",
-                badgeText = "WEB FILTER",
+                title = "Website Blocked",
+                subtitle = "Access matching \"$trigger\" is blocked by TimeLock website filter.",
+                badgeText = "WEBSITE BLOCKED",
                 allowEmergencyBreak = true,
                 navigateHomeOnClose = true
             )
         )
-    }
-
-    // ---- In-App 15-Minute Scroll Reality Check ----
-
-    private fun handleScrollRealityCheck(pkg: String, nowMs: Long) {
-        val thresholdMinutes = filterConfig.scrollRealityCheckMinutes
-        if (thresholdMinutes <= 0) return
-
-        if (activeScrollPkg != pkg || nowMs - lastScrollEventMs > SCROLL_IDLE_RESET_MS) {
-            activeScrollPkg = pkg
-            scrollSessionStartMs = nowMs
-        }
-        lastScrollEventMs = nowMs
-
-        val elapsedMs = nowMs - scrollSessionStartMs
-        val thresholdMs = thresholdMinutes * 60_000L
-        if (elapsedMs >= thresholdMs && nowMs - lastScrollWarningMs >= SCROLL_WARNING_REPEAT_MS) {
-            lastScrollWarningMs = nowMs
-            val mins = (elapsedMs / 60_000L).toInt().coerceAtLeast(thresholdMinutes)
-            val appName = SOCIAL_APP_DISPLAY_NAMES[pkg] ?: "Social App"
-            overlayManager.showScrollWarningPill(appName, mins) {
-                activeScrollPkg = null
-                scrollSessionStartMs = 0L
-            }
-        }
     }
 
     // ---- Strict Mode Settings & Multi-Window Guards ----
@@ -657,25 +612,40 @@ class SmartAccessibilityService : AccessibilityService() {
 
     private fun checkAndBlockMultiWindowBypass(nowMs: Long): Boolean {
         val currentWindows = windows ?: return false
+        val dm = resources.displayMetrics
+        val minFullW = (dm.widthPixels * 0.90f).toInt()
+        val minFullH = (dm.heightPixels * 0.85f).toInt()
+        val rect = Rect()
+
         val appWindowPkgs = HashSet<String>()
+        var hasSmallerSplitOrFloatingWindow = false
+
         for (win in currentWindows) {
-            if (win.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
-                val root = win.root ?: continue
-                val winPkg = root.packageName?.toString()
-                @Suppress("DEPRECATION")
-                runCatching { root.recycle() }
-                if (!winPkg.isNullOrEmpty() && winPkg != packageName && winPkg != "com.android.systemui") {
-                    appWindowPkgs.add(winPkg)
-                }
+            if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val root = win.root ?: continue
+            val winPkg = root.packageName?.toString()
+            @Suppress("DEPRECATION")
+            runCatching { root.recycle() }
+            if (winPkg.isNullOrEmpty() ||
+                winPkg == packageName ||
+                winPkg == "com.android.systemui" ||
+                isLauncherPackage(winPkg)
+            ) {
+                continue
+            }
+            appWindowPkgs.add(winPkg)
+            win.getBoundsInScreen(rect)
+            if (rect.width() in 1 until minFullW || rect.height() in 1 until minFullH) {
+                hasSmallerSplitOrFloatingWindow = true
             }
         }
 
-        if (appWindowPkgs.size <= 1) return false
+        if (appWindowPkgs.size <= 1 || !hasSmallerSplitOrFloatingWindow) return false
 
         val hasRestrictedAppInSplit = appWindowPkgs.any { pkg ->
             limitedPackages.contains(pkg) ||
-                SCROLL_TRACKED_PACKAGES.contains(pkg) ||
-                (prefsStore.isStrictModeLocked(nowMs) && SETTINGS_AND_INSTALLER_PACKAGES.contains(pkg))
+                MULTI_WINDOW_MONITORED_PACKAGES.contains(pkg) ||
+                SETTINGS_AND_INSTALLER_PACKAGES.contains(pkg)
         }
 
         if (!hasRestrictedAppInSplit) return false
@@ -698,6 +668,14 @@ class SmartAccessibilityService : AccessibilityService() {
         return true
     }
 
+    private fun isLauncherPackage(pkg: String): Boolean {
+        if (pkg == defaultLauncherPkg) return true
+        val lower = pkg.lowercase(Locale.US)
+        return lower.contains("launcher") ||
+            lower == "com.miui.home" ||
+            lower == "com.oppo.launcher"
+    }
+
     // ---- Accessibility Tree & Config Helpers ----
 
     private fun triggerInstantBack(nowMs: Long) {
@@ -714,17 +692,6 @@ class SmartAccessibilityService : AccessibilityService() {
             }
         }
         return false
-    }
-
-    private fun findFirstTextByViewIds(root: AccessibilityNodeInfo, ids: List<String>): String {
-        for (id in ids) {
-            val nodes = root.findAccessibilityNodeInfosByViewId(id)
-            for (node in nodes) {
-                val text = node.text?.toString()?.trim()
-                if (!text.isNullOrEmpty()) return text
-            }
-        }
-        return ""
     }
 
     private fun hasSelectedNodeWithText(node: AccessibilityNodeInfo, needleLower: String, depth: Int = 0): Boolean {
@@ -763,6 +730,30 @@ class SmartAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun findFirstTextOrDescByViewIds(root: AccessibilityNodeInfo, ids: List<String>): String {
+        for (id in ids) {
+            val nodes = root.findAccessibilityNodeInfosByViewId(id)
+            for (node in nodes) {
+                val text = node.text?.toString()?.trim()
+                if (!text.isNullOrEmpty()) return text
+                val desc = node.contentDescription?.toString()?.trim()
+                if (!desc.isNullOrEmpty()) return desc
+            }
+        }
+        return ""
+    }
+
+    private fun findContainerSummaryByViewIds(root: AccessibilityNodeInfo, ids: List<String>): String {
+        val collected = ArrayList<String>(24)
+        for (id in ids) {
+            val nodes = root.findAccessibilityNodeInfosByViewId(id)
+            val target = nodes.firstOrNull() ?: continue
+            collectWindowTexts(target, collected, maxNodes = 24, depth = 0)
+            if (collected.isNotEmpty()) break
+        }
+        return collected.joinToString(" • ")
+    }
+
     private fun matchesAnyTerm(haystackLower: String, terms: List<String>): Boolean {
         return terms.any { term -> term.isNotEmpty() && haystackLower.contains(term) }
     }
@@ -780,10 +771,9 @@ class SmartAccessibilityService : AccessibilityService() {
                 youtubeStudyOnly = obj.optBoolean("youtubeStudyOnly", false),
                 studyKeywords = jsonArrayLowerList(obj.optJSONArray("studyKeywords")),
                 whitelistedChannels = jsonArrayLowerList(obj.optJSONArray("whitelistedChannels")),
-                browserBlockerEnabled = obj.optBoolean("browserBlockerEnabled", true),
+                browserBlockerEnabled = obj.optBoolean("browserBlockerEnabled", false),
                 blockedDomains = jsonArrayLowerList(obj.optJSONArray("blockedDomains")),
-                blockedKeywords = jsonArrayLowerList(obj.optJSONArray("blockedKeywords")),
-                scrollRealityCheckMinutes = obj.optInt("scrollRealityCheckMinutes", 15)
+                blockedKeywords = jsonArrayLowerList(obj.optJSONArray("blockedKeywords"))
             )
         }
 
@@ -820,10 +810,9 @@ class SmartAccessibilityService : AccessibilityService() {
         val youtubeStudyOnly: Boolean = false,
         val studyKeywords: List<String> = emptyList(),
         val whitelistedChannels: List<String> = emptyList(),
-        val browserBlockerEnabled: Boolean = true,
+        val browserBlockerEnabled: Boolean = false,
         val blockedDomains: List<String> = emptyList(),
-        val blockedKeywords: List<String> = emptyList(),
-        val scrollRealityCheckMinutes: Int = 15
+        val blockedKeywords: List<String> = emptyList()
     )
 
     companion object {
@@ -840,8 +829,6 @@ class SmartAccessibilityService : AccessibilityService() {
         private const val BACK_ACTION_DEBOUNCE_MS = 650L
         private const val CONTENT_BLOCK_COOLDOWN_MS = 1800L
         private const val SETTINGS_GUARD_COOLDOWN_MS = 1000L
-        private const val SCROLL_IDLE_RESET_MS = 45_000L
-        private const val SCROLL_WARNING_REPEAT_MS = 5 * 60_000L
 
         private val BROWSER_URL_IDS = mapOf(
             "com.android.chrome" to listOf("com.android.chrome:id/url_bar"),
@@ -852,10 +839,11 @@ class SmartAccessibilityService : AccessibilityService() {
                 "org.mozilla.firefox:id/url_bar_title"
             ),
             "com.opera.browser" to listOf("com.opera.browser:id/url_field"),
-            "com.duckduckgo.mobile.android" to listOf("com.duckduckgo.mobile.android:id/omnibarTextInput")
+            "com.duckduckgo.mobile.android" to listOf("com.duckduckgo.mobile.android:id/omnibarTextInput"),
+            "com.sec.android.app.sbrowser" to listOf("com.sec.android.app.sbrowser:id/location_bar_edit_text")
         )
 
-        private val SCROLL_TRACKED_PACKAGES = setOf(
+        private val MULTI_WINDOW_MONITORED_PACKAGES = setOf(
             "com.instagram.android",
             "com.zhiliaoapp.musically",
             "com.ss.android.ugc.trill",
@@ -864,17 +852,6 @@ class SmartAccessibilityService : AccessibilityService() {
             "com.twitter.android",
             "com.facebook.katana",
             "com.google.android.youtube"
-        )
-
-        private val SOCIAL_APP_DISPLAY_NAMES = mapOf(
-            "com.instagram.android" to "Instagram",
-            "com.zhiliaoapp.musically" to "TikTok",
-            "com.ss.android.ugc.trill" to "TikTok",
-            "com.snapchat.android" to "Snapchat",
-            "com.reddit.frontpage" to "Reddit",
-            "com.twitter.android" to "X",
-            "com.facebook.katana" to "Facebook",
-            "com.google.android.youtube" to "YouTube"
         )
 
         private val SETTINGS_AND_INSTALLER_PACKAGES = setOf(

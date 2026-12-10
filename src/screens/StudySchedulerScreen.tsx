@@ -31,7 +31,6 @@ import {
 } from '../utils/formatters';
 
 const ALL_DAYS: DayOfWeek[] = [2, 3, 4, 5, 6, 7, 1];
-const SCROLL_THRESHOLD_OPTIONS = [0, 10, 15, 20];
 const SHORT_VIDEO_LIMIT_PRESETS = [0, 5, 10, 15, 30];
 
 export const StudySchedulerScreen: React.FC = React.memo(() => {
@@ -81,6 +80,7 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
   const [newKeyword, setNewKeyword] = useState('');
   const [newChannel, setNewChannel] = useState('');
   const [newDomain, setNewDomain] = useState('');
+  const [newBlockedKeyword, setNewBlockedKeyword] = useState('');
 
   const [wifiSsidInput, setWifiSsidInput] = useState('');
   const [wifiLabelInput, setWifiLabelInput] = useState('Campus Wi-Fi');
@@ -283,12 +283,7 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
   };
 
   const updateContentFlag = async (
-    key:
-      | 'blockReels'
-      | 'blockShorts'
-      | 'blockSpotlight'
-      | 'youtubeStudyOnly'
-      | 'browserBlockerEnabled',
+    key: 'youtubeStudyOnly' | 'browserBlockerEnabled',
     val: boolean,
   ) => {
     await updateRules(prev => ({
@@ -301,7 +296,11 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
   };
 
   const addFilterToken = async (
-    field: 'studyKeywords' | 'whitelistedChannels' | 'blockedDomains',
+    field:
+      | 'studyKeywords'
+      | 'whitelistedChannels'
+      | 'blockedDomains'
+      | 'blockedKeywords',
     value: string,
     clearFn: () => void,
   ) => {
@@ -326,7 +325,11 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
   };
 
   const removeFilterToken = async (
-    field: 'studyKeywords' | 'whitelistedChannels' | 'blockedDomains',
+    field:
+      | 'studyKeywords'
+      | 'whitelistedChannels'
+      | 'blockedDomains'
+      | 'blockedKeywords',
     token: string,
   ) => {
     await updateRules(prev => ({
@@ -513,7 +516,8 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
             <Text style={styles.kicker}>SLEEP & MORNING GUARD</Text>
             <Text style={styles.cardTitle}>Bedtime & Wind-Down</Text>
             <Text style={styles.mutedText}>
-              Locks apps {rules.bedtime.windDownMinutesBeforeSleep}m before{' '}
+              Blocks all non-essential apps (keeps whitelisted apps allowed){' '}
+              {rules.bedtime.windDownMinutesBeforeSleep}m before{' '}
               {formatTime24to12(
                 rules.bedtime.sleepHour,
                 rules.bedtime.sleepMinute,
@@ -632,10 +636,10 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
         )}
       </GlassCard>
 
-      {/* In-App Content Filtering */}
+      {/* Short-Form Watch Limits */}
       <GlassCard>
-        <Text style={styles.kicker}>IN-APP DISTRACTION BLOCKING</Text>
-        <Text style={styles.cardTitle}>Short-Form & Content Filters</Text>
+        <Text style={styles.kicker}>SHORT-FORM WATCH LIMITS</Text>
+        <Text style={styles.cardTitle}>Reels, Shorts & Spotlight Quotas</Text>
 
         <View style={styles.toggleList}>
           {[
@@ -781,23 +785,24 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
               </View>
             );
           })}
+        </View>
+      </GlassCard>
 
-          <View style={styles.toggleRow}>
-            <Text style={styles.toggleLabel}>YouTube Study-Only Mode</Text>
-            <Switch
-              value={rules.contentFilter.youtubeStudyOnly}
-              onValueChange={v => updateContentFlag('youtubeStudyOnly', v)}
-              trackColor={{ false: COLORS.border, true: COLORS.primaryMuted }}
-              thumbColor={
-                rules.contentFilter.youtubeStudyOnly
-                  ? COLORS.primary
-                  : COLORS.textSecondary
-              }
-            />
-          </View>
+      {/* Website Blocking & YouTube Education Filter */}
+      <GlassCard>
+        <Text style={styles.kicker}>WEB & YOUTUBE EDUCATION FILTERS</Text>
+        <Text style={styles.cardTitle}>
+          Website Blocking & YouTube Study Filter
+        </Text>
 
+        <View style={styles.toggleList}>
           <View style={styles.toggleRow}>
-            <Text style={styles.toggleLabel}>Browser URL & Domain Blocker</Text>
+            <View style={styles.flexOne}>
+              <Text style={styles.toggleLabel}>Website Blocking</Text>
+              <Text style={styles.shortQuotaHint}>
+                Blocks listed websites and URL keywords in mobile browsers.
+              </Text>
+            </View>
             <Switch
               value={rules.contentFilter.browserBlockerEnabled}
               onValueChange={v => updateContentFlag('browserBlockerEnabled', v)}
@@ -809,76 +814,39 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
               }
             />
           </View>
-        </View>
 
-        {/* Scroll Reality Check Threshold */}
-        <Text style={styles.subLabel}>In-App Scroll Reality Check</Text>
-        <View style={styles.chipWrap}>
-          {SCROLL_THRESHOLD_OPTIONS.map(mins => (
-            <Pressable
-              key={mins}
-              onPress={() =>
-                updateRules(prev => ({
-                  ...prev,
-                  contentFilter: {
-                    ...prev.contentFilter,
-                    scrollRealityCheckMinutes: mins,
-                  },
-                }))
-              }
-              style={[
-                styles.chip,
-                rules.contentFilter.scrollRealityCheckMinutes === mins &&
-                  styles.chipActive,
-              ]}>
-              <Text
-                style={[
-                  styles.chipText,
-                  rules.contentFilter.scrollRealityCheckMinutes === mins &&
-                    styles.chipTextActive,
-                ]}>
-                {mins === 0 ? 'Off' : `${mins}m`}
+          <View style={styles.toggleRow}>
+            <View style={styles.flexOne}>
+              <Text style={styles.toggleLabel}>
+                Filter YouTube for Education
               </Text>
-            </Pressable>
-          ))}
+              <Text style={styles.shortQuotaHint}>
+                Allows only educational topics and your favourite channels on
+                YouTube.
+              </Text>
+            </View>
+            <Switch
+              value={rules.contentFilter.youtubeStudyOnly}
+              onValueChange={v => updateContentFlag('youtubeStudyOnly', v)}
+              trackColor={{ false: COLORS.border, true: COLORS.primaryMuted }}
+              thumbColor={
+                rules.contentFilter.youtubeStudyOnly
+                  ? COLORS.primary
+                  : COLORS.textSecondary
+              }
+            />
+          </View>
         </View>
 
-        {/* Study Keywords */}
-        <Text style={styles.subLabel}>YouTube Study Keywords</Text>
-        <View style={styles.inlineInputRow}>
-          <TextInput
-            value={newKeyword}
-            onChangeText={setNewKeyword}
-            placeholder="Add keyword (e.g., calculus)"
-            placeholderTextColor={COLORS.textMuted}
-            style={[styles.input, styles.flexOne]}
-          />
-          <PrimaryButton
-            label="Add"
-            compact
-            onPress={() =>
-              addFilterToken('studyKeywords', newKeyword, () => setNewKeyword(''))
-            }
-          />
-        </View>
-        <View style={styles.chipWrap}>
-          {rules.contentFilter.studyKeywords.map(kw => (
-            <Pressable
-              key={kw}
-              onPress={() => removeFilterToken('studyKeywords', kw)}
-              style={styles.tagChip}>
-              <Text style={styles.tagText}>{kw} ✕</Text>
-            </Pressable>
-          ))}
-        </View>
-
-        {/* Whitelisted Channels */}
-        <Text style={styles.subLabel}>Whitelisted YouTube Channels</Text>
+        {/* Favourite YouTube Channels */}
+        <Text style={styles.subLabel}>
+          Favourite YouTube Channels (Always Allowed)
+        </Text>
         <View style={styles.inlineInputRow}>
           <TextInput
             value={newChannel}
             onChangeText={setNewChannel}
-            placeholder="Add channel (e.g., 3Blue1Brown)"
+            placeholder="Add favourite channel (e.g., Physics Wallah)"
             placeholderTextColor={COLORS.textMuted}
             style={[styles.input, styles.flexOne]}
           />
@@ -903,13 +871,44 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
           ))}
         </View>
 
-        {/* Blocked Domains */}
-        <Text style={styles.subLabel}>Blocked Browser Domains</Text>
+        {/* Education Keywords */}
+        <Text style={styles.subLabel}>YouTube Education Keywords</Text>
+        <View style={styles.inlineInputRow}>
+          <TextInput
+            value={newKeyword}
+            onChangeText={setNewKeyword}
+            placeholder="Add topic (e.g., calculus, lecture)"
+            placeholderTextColor={COLORS.textMuted}
+            style={[styles.input, styles.flexOne]}
+          />
+          <PrimaryButton
+            label="Add"
+            compact
+            onPress={() =>
+              addFilterToken('studyKeywords', newKeyword, () =>
+                setNewKeyword(''),
+              )
+            }
+          />
+        </View>
+        <View style={styles.chipWrap}>
+          {rules.contentFilter.studyKeywords.map(kw => (
+            <Pressable
+              key={kw}
+              onPress={() => removeFilterToken('studyKeywords', kw)}
+              style={styles.tagChip}>
+              <Text style={styles.tagText}>{kw} ✕</Text>
+            </Pressable>
+          ))}
+        </View>
+
+        {/* Blocked Websites / Domains */}
+        <Text style={styles.subLabel}>Blocked Websites & Domains</Text>
         <View style={styles.inlineInputRow}>
           <TextInput
             value={newDomain}
             onChangeText={setNewDomain}
-            placeholder="Add domain (e.g., twitch.tv)"
+            placeholder="Add website (e.g., instagram.com)"
             placeholderTextColor={COLORS.textMuted}
             autoCapitalize="none"
             style={[styles.input, styles.flexOne]}
@@ -918,7 +917,9 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
             label="Add"
             compact
             onPress={() =>
-              addFilterToken('blockedDomains', newDomain, () => setNewDomain(''))
+              addFilterToken('blockedDomains', newDomain, () =>
+                setNewDomain(''),
+              )
             }
           />
         </View>
@@ -929,6 +930,38 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
               onPress={() => removeFilterToken('blockedDomains', dom)}
               style={[styles.tagChip, styles.dangerTagChip]}>
               <Text style={styles.dangerTagText}>{dom} ✕</Text>
+            </Pressable>
+          ))}
+        </View>
+
+        {/* Blocked URL Keywords */}
+        <Text style={styles.subLabel}>Blocked URL Keywords</Text>
+        <View style={styles.inlineInputRow}>
+          <TextInput
+            value={newBlockedKeyword}
+            onChangeText={setNewBlockedKeyword}
+            placeholder="Add URL keyword (e.g., gaming)"
+            placeholderTextColor={COLORS.textMuted}
+            autoCapitalize="none"
+            style={[styles.input, styles.flexOne]}
+          />
+          <PrimaryButton
+            label="Add"
+            compact
+            onPress={() =>
+              addFilterToken('blockedKeywords', newBlockedKeyword, () =>
+                setNewBlockedKeyword(''),
+              )
+            }
+          />
+        </View>
+        <View style={styles.chipWrap}>
+          {rules.contentFilter.blockedKeywords.map(kw => (
+            <Pressable
+              key={kw}
+              onPress={() => removeFilterToken('blockedKeywords', kw)}
+              style={[styles.tagChip, styles.dangerTagChip]}>
+              <Text style={styles.dangerTagText}>{kw} ✕</Text>
             </Pressable>
           ))}
         </View>

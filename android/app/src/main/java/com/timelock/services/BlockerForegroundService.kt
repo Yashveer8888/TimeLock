@@ -80,12 +80,16 @@ class BlockerForegroundService : Service() {
     private var currentForegroundPkg: String? = null
 
     @Volatile
+    private var currentForegroundClass: String? = null
+
+    @Volatile
     private var lastDismissedPkg: String? = null
 
     @Volatile
     private var lastDismissedAtMs: Long = 0L
 
     private var lastEventScanMs = 0L
+    private var lastProcessedEventTs = 0L
     private var lastFullRecalibrationMs = 0L
     private var lastDateKey = ""
     private var lastStudyCreditTickMs = 0L
@@ -175,17 +179,6 @@ class BlockerForegroundService : Service() {
         contextTriggerManager = ContextTriggerManager(this)
         overlayManager = OverlayManager(this).apply {
             listener = object : OverlayManager.Listener {
-                override fun onSessionGranted(packageName: String, minutes: Int, expiresAtMs: Long) {
-                    dbHelper.insertTimelineEvent(
-                        eventType = "MINDFUL_SESSION",
-                        packageName = packageName,
-                        title = "Mindful Session: ${getAppLabel(packageName)}",
-                        detail = "Intentional $minutes min session selected",
-                        durationMs = minutes * 60_000L
-                    )
-                    workerHandler?.post { onMonitorTick() }
-                }
-
                 override fun onEmergencyBreakTriggered(expiresAtMs: Long) {
                     dbHelper.insertTimelineEvent(
                         eventType = "EMERGENCY_BREAK",
@@ -201,9 +194,11 @@ class BlockerForegroundService : Service() {
                     workerHandler?.post {
                         val dismissNow = System.currentTimeMillis()
                         currentForegroundPkg = null
+                        currentForegroundClass = null
                         lastDismissedPkg = packageName
                         lastDismissedAtMs = dismissNow
                         lastEventScanMs = dismissNow
+                        lastProcessedEventTs = dismissNow + 1L
                     }
                 }
             }
@@ -304,8 +299,12 @@ class BlockerForegroundService : Service() {
             recalibrateTodayUsage(nowMs)
         }
 
-        // Check monotonic clock drift against wall clock to prevent clock-rollback bypasses
-        prefsStore.checkAndRecordTimeTampering(nowMs, SystemClock.elapsedRealtime())
+        // Check monotonic clock drift against wall clock only while Strict Mode is locked ON
+        if (prefsStore.isStrictModeLocked(nowMs)) {
+            prefsStore.checkAndRecordTimeTampering(nowMs, SystemClock.elapsedRealtime())
+        } else {
+            prefsStore.updateTimeCheckpoint(nowMs, SystemClock.elapsedRealtime())
+        }
 
         // Handle Pomodoro progression and ambient audio even if screen is off
         evaluatePomodoroTick(nowMs)
@@ -329,7 +328,13 @@ class BlockerForegroundService : Service() {
         // Track daily study minutes while inside active study schedule or Pomodoro focus block
         creditStudyTimeIfFocused(nowMs)
 
-        val pkg = currentForegroundPkg ?: return
+        val pkg = currentForegroundPkg
+        if (pkg == null) {
+            if (overlayManager.isShowing()) {
+                overlayManager.dismiss()
+            }
+            return
+        }
         if (pkg == lastDismissedPkg && nowMs - lastDismissedAtMs < 3500L) {
             // Wait for a genuine new resume event after dismissing to Home
             return
@@ -406,7 +411,7 @@ class BlockerForegroundService : Service() {
             }
         }
 
-        // 3. Whitelist-Only Mode (global or via active schedule)
+        // 3. Whitelist-Only Mode (manual toggle or active schedule)
         val activeSchedules = findActiveSchedules(nowMs)
         val whitelistSchedule = activeSchedules.firstOrNull { it.mode == "whitelist_only" }
         if (whitelistEnabled || whitelistSchedule != null) {
@@ -414,13 +419,14 @@ class BlockerForegroundService : Service() {
             whitelistSchedule?.whitelistedPackages?.let { allowed.addAll(it) }
             if (!allowed.contains(pkg)) {
                 val source = whitelistSchedule?.name ?: "Study Whitelist Mode"
+                val badge = if (whitelistSchedule != null) "FOCUS SCHEDULE" else "WHITELIST MODE"
                 return OverlayManager.OverlayRequest(
                     mode = OverlayManager.Mode.HARD_LOCK,
                     packageName = pkg,
                     appName = appName,
                     title = "$appName blocked by $source",
                     subtitle = "Only whitelisted study and essential apps are allowed right now.",
-                    badgeText = "WHITELIST MODE",
+                    badgeText = badge,
                     allowEmergencyBreak = true
                 )
             }
@@ -461,43 +467,41 @@ class BlockerForegroundService : Service() {
             )
         }
 
-        // 5. Bedtime & Morning Wind-Down
+        // 5. Bedtime & Morning Wind-Down (blocks all non-essential apps; keeps whitelisted apps allowed)
         if (isBedtimeWindowActive(bedtimeRule, nowMs)) {
-            val isBedtimeTarget = if (bedtimeRule.blockedPackages.isNotEmpty()) {
-                bedtimeRule.blockedPackages.contains(pkg)
-            } else {
-                appLimits.any { it.packageName == pkg }
-            }
-            if (isBedtimeTarget) {
+            if (!whitelistedPackages.contains(pkg)) {
                 return OverlayManager.OverlayRequest(
                     mode = OverlayManager.Mode.HARD_LOCK,
                     packageName = pkg,
                     appName = appName,
                     title = "Bedtime & Wind-Down Lock",
-                    subtitle = "$appName is locked to protect your sleep and morning routine.",
-                    badgeText = "WIND-DOWN",
+                    subtitle = "$appName is locked during your sleep window. Only whitelisted essential apps are allowed.",
+                    badgeText = "FOCUS SCHEDULE",
                     allowEmergencyBreak = true
                 )
             }
         }
 
-        // 6. Time tampering penalty on limited apps
+        // 6. Time tampering penalty (only enforced while Strict Mode is ON)
         val limitRule = appLimits.firstOrNull { it.enabled && it.packageName == pkg }
         val groupRule = appGroups.firstOrNull { it.enabled && it.packageNames.contains(pkg) }
-        if ((limitRule != null || groupRule != null) && prefsStore.isTimeTamperPenaltyActive(nowMs)) {
+        if ((limitRule != null || groupRule != null) &&
+            prefsStore.isStrictModeLocked(nowMs) &&
+            prefsStore.isTimeTamperPenaltyActive(nowMs)
+        ) {
             return OverlayManager.OverlayRequest(
                 mode = OverlayManager.Mode.HARD_LOCK,
                 packageName = pkg,
                 appName = appName,
-                title = "System Clock Tampering Detected",
-                subtitle = "TimeLock locked distracting apps because device time was modified.",
-                badgeText = "TAMPER GUARD",
+                title = "Strict Mode Time Tamper Lock",
+                subtitle = "TimeLock locked restricted apps because system time was modified during Strict Mode.",
+                badgeText = "STRICT LOCK",
                 allowEmergencyBreak = false
             )
         }
 
         // 7. Combined App Group Daily Limit
-        if (groupRule != null) {
+        if (groupRule != null && groupRule.combinedDailyLimitMinutes > 0) {
             val groupUsedMs = groupRule.packageNames.sumOf { usageTotalsMs[it] ?: 0L }
             val groupLimitMs = groupRule.combinedDailyLimitMinutes * 60_000L
             if (groupUsedMs >= groupLimitMs) {
@@ -515,8 +519,8 @@ class BlockerForegroundService : Service() {
             }
         }
 
-        // 8. Individual Daily App Limit + Mindful Friction Session Selector
-        if (limitRule != null) {
+        // 8. Individual Daily App Limit (block screen shows strictly once limit completes)
+        if (limitRule != null && limitRule.dailyLimitMinutes > 0) {
             val usedMs = usageTotalsMs[pkg] ?: 0L
             val limitMs = limitRule.dailyLimitMinutes * 60_000L
             val usedMin = (usedMs / 60_000L).toInt()
@@ -532,24 +536,6 @@ class BlockerForegroundService : Service() {
                     usageSummaryText = "Used today: ${usedMin}m / ${limitRule.dailyLimitMinutes}m",
                     allowEmergencyBreak = true
                 )
-            }
-
-            if (limitRule.mindfulFrictionEnabled) {
-                val sessionExpiry = prefsStore.getTemporarySessionExpiryMs(pkg, nowMs)
-                if (sessionExpiry <= nowMs) {
-                    val remainingMins = max(1, limitRule.dailyLimitMinutes - usedMin)
-                    return OverlayManager.OverlayRequest(
-                        mode = OverlayManager.Mode.MINDFUL_BREATHING,
-                        packageName = pkg,
-                        appName = appName,
-                        title = "Do you really need to open $appName?",
-                        subtitle = "Take 5 seconds to breathe and choose an intentional session.",
-                        badgeText = "MINDFUL FRICTION",
-                        usageSummaryText = "Used today: ${usedMin}m / ${limitRule.dailyLimitMinutes}m",
-                        remainingDailyMinutes = remainingMins,
-                        allowEmergencyBreak = false
-                    )
-                }
             }
         }
 
@@ -647,30 +633,48 @@ class BlockerForegroundService : Service() {
         val events = runCatching { usageStatsManager.queryEvents(queryStart, nowMs) }.getOrNull() ?: return
         val event = UsageEvents.Event()
         var latestPkg = currentForegroundPkg
-        var latestTs = lastEventScanMs
+        var latestClass = currentForegroundClass
+        var maxEventTs = lastProcessedEventTs - 1L
+        val minTs = lastProcessedEventTs
 
         while (events.hasNextEvent()) {
             events.getNextEvent(event)
-            if (event.timeStamp >= latestTs) {
-                when (event.eventType) {
-                    EVENT_ACTIVITY_RESUMED -> {
-                        if (!event.packageName.isNullOrEmpty()) {
-                            latestPkg = event.packageName
-                            latestTs = event.timeStamp
-                            if (event.timeStamp > lastDismissedAtMs) {
-                                lastDismissedPkg = null
-                            }
+            if (event.timeStamp < minTs) continue
+            if (event.timeStamp > maxEventTs) {
+                maxEventTs = event.timeStamp
+            }
+            val pkg = event.packageName
+            val cls = event.className ?: "_default"
+            when (event.eventType) {
+                EVENT_ACTIVITY_RESUMED -> {
+                    if (!pkg.isNullOrEmpty() && !IGNORED_SYSTEM_UI_PACKAGES.contains(pkg)) {
+                        latestPkg = pkg
+                        latestClass = cls
+                        if (event.timeStamp > lastDismissedAtMs) {
+                            lastDismissedPkg = null
                         }
                     }
-                    EVENT_SCREEN_NON_INTERACTIVE, EVENT_KEYGUARD_SHOWN, EVENT_DEVICE_SHUTDOWN -> {
+                }
+                EVENT_ACTIVITY_PAUSED, EVENT_ACTIVITY_STOPPED -> {
+                    if (!pkg.isNullOrEmpty() && pkg == latestPkg &&
+                        (cls == latestClass || cls == "_default" || latestClass == "_default")
+                    ) {
                         latestPkg = null
-                        latestTs = event.timeStamp
+                        latestClass = null
                     }
+                }
+                EVENT_SCREEN_NON_INTERACTIVE, EVENT_KEYGUARD_SHOWN, EVENT_DEVICE_SHUTDOWN -> {
+                    latestPkg = null
+                    latestClass = null
                 }
             }
         }
+        if (maxEventTs >= minTs) {
+            lastProcessedEventTs = maxEventTs + 1L
+        }
         lastEventScanMs = nowMs
         currentForegroundPkg = latestPkg
+        currentForegroundClass = latestClass
     }
 
     private fun recalibrateTodayUsage(nowMs: Long) {
@@ -686,14 +690,19 @@ class BlockerForegroundService : Service() {
         val lookbackStart = max(0L, dayStart - 4 * 3600_000L)
         val events = runCatching { usageStatsManager.queryEvents(lookbackStart, nowMs) }.getOrNull() ?: return
 
-        val openClasses = HashMap<String, HashSet<String>>()
-        val pkgStart = HashMap<String, Long>()
         val totals = HashMap<String, Long>()
-        var latestResumedPkg: String? = null
+        var activePkg: String? = null
+        var activeClass: String? = null
+        var activeStartMs = 0L
+        var maxEventTs = 0L
 
-        fun closePkg(pkg: String, closeAt: Long) {
-            val rawStart = pkgStart.remove(pkg) ?: return
-            openClasses.remove(pkg)
+        fun closeActive(closeAt: Long) {
+            val pkg = activePkg ?: return
+            val rawStart = activeStartMs
+            activePkg = null
+            activeClass = null
+            activeStartMs = 0L
+            if (pkg == packageName || exemptPackagesCache.contains(pkg)) return
             if (closeAt <= dayStart) return
             val dur = min(closeAt, nowMs) - max(rawStart, dayStart)
             if (dur > 0L) {
@@ -704,44 +713,51 @@ class BlockerForegroundService : Service() {
         val event = UsageEvents.Event()
         while (events.hasNextEvent()) {
             events.getNextEvent(event)
+            if (event.timeStamp > maxEventTs) {
+                maxEventTs = event.timeStamp
+            }
             val pkg = event.packageName
             val cls = event.className ?: "_default"
             when (event.eventType) {
                 EVENT_ACTIVITY_RESUMED -> {
-                    if (!pkg.isNullOrEmpty()) {
-                        latestResumedPkg = pkg
-                        val set = openClasses.getOrPut(pkg) { HashSet() }
-                        if (set.isEmpty()) pkgStart[pkg] = event.timeStamp
-                        set.add(cls)
-                    }
-                }
-                EVENT_ACTIVITY_PAUSED, EVENT_ACTIVITY_STOPPED -> {
-                    if (!pkg.isNullOrEmpty()) {
-                        val set = openClasses[pkg]
-                        if (set != null && set.remove(cls) && set.isEmpty()) {
-                            closePkg(pkg, event.timeStamp)
+                    if (!pkg.isNullOrEmpty() && !IGNORED_SYSTEM_UI_PACKAGES.contains(pkg)) {
+                        if (activePkg != null && activePkg != pkg) {
+                            closeActive(event.timeStamp)
+                        }
+                        if (activePkg == null) {
+                            activePkg = pkg
+                            activeClass = cls
+                            activeStartMs = event.timeStamp
+                        } else {
+                            activeClass = cls
                         }
                     }
                 }
-                EVENT_SCREEN_NON_INTERACTIVE, EVENT_KEYGUARD_SHOWN, EVENT_DEVICE_SHUTDOWN -> {
-                    latestResumedPkg = null
-                    for (active in pkgStart.keys.toList()) {
-                        closePkg(active, event.timeStamp)
+                EVENT_ACTIVITY_PAUSED, EVENT_ACTIVITY_STOPPED -> {
+                    if (!pkg.isNullOrEmpty() && pkg == activePkg &&
+                        (cls == activeClass || cls == "_default" || activeClass == "_default")
+                    ) {
+                        closeActive(event.timeStamp)
                     }
+                }
+                EVENT_SCREEN_NON_INTERACTIVE, EVENT_KEYGUARD_SHOWN, EVENT_DEVICE_SHUTDOWN -> {
+                    closeActive(event.timeStamp)
                 }
             }
         }
 
+        val liveForegroundPkg = if (powerManager.isInteractive) activePkg else null
+        val liveForegroundClass = if (powerManager.isInteractive) activeClass else null
         if (powerManager.isInteractive) {
-            for (active in pkgStart.keys.toList()) {
-                closePkg(active, nowMs)
-            }
+            closeActive(nowMs)
         }
 
         usageTotalsMs.clear()
         usageTotalsMs.putAll(totals)
-        currentForegroundPkg = latestResumedPkg
+        currentForegroundPkg = liveForegroundPkg
+        currentForegroundClass = liveForegroundClass
         lastEventScanMs = nowMs
+        lastProcessedEventTs = max(dayStart, maxEventTs + 1L)
     }
 
     private fun reloadRulesFromPrefs() {
@@ -802,6 +818,9 @@ class BlockerForegroundService : Service() {
                 "com.android.server.telecom",
                 "com.google.android.dialer",
                 "com.android.dialer",
+                "com.google.android.deskclock",
+                "com.android.deskclock",
+                "com.sec.android.app.clockpackage",
                 "com.android.settings" // Protected selectively by SmartAccessibilityService Strict Mode Guard
             )
         )
@@ -1251,5 +1270,12 @@ class BlockerForegroundService : Service() {
         private const val EVENT_KEYGUARD_SHOWN = 17
         private const val EVENT_ACTIVITY_STOPPED = 23
         private const val EVENT_DEVICE_SHUTDOWN = 26
+
+        private val IGNORED_SYSTEM_UI_PACKAGES = setOf(
+            "com.android.systemui",
+            "android",
+            "com.android.permissioncontroller",
+            "com.google.android.permissioncontroller"
+        )
     }
 }

@@ -40,7 +40,6 @@ import com.timelock.context.ContextTriggerManager
 import com.timelock.context.OemBatteryHelper
 import com.timelock.data.PrefsStore
 import com.timelock.data.TimeLockDbHelper
-import com.timelock.overlay.OverlayManager
 import com.timelock.receivers.TimeLockDeviceAdmin
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
@@ -115,14 +114,7 @@ class UsageAndStatsModule(
     }
 
     override fun onNewIntent(intent: Intent) {
-        if (intent.action == OverlayManager.ACTION_OPEN_TIMELOCK_HOME ||
-            intent.getBooleanExtra(OverlayManager.EXTRA_OPEN_HOME_TAB, false)
-        ) {
-            emitEvent(
-                "onNavigateToHomeTab",
-                Arguments.createMap().apply { putBoolean("openHome", true) }
-            )
-        }
+        // Not required
     }
 
     @ReactMethod

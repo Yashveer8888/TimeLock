@@ -5,7 +5,8 @@ describe('TimeLockStorage', () => {
     const defaults = createDefaultRulesBundle();
     expect(defaults.contentFilter.blockReels).toBe(true);
     expect(defaults.contentFilter.blockShorts).toBe(true);
-    expect(defaults.contentFilter.scrollRealityCheckMinutes).toBe(15);
+    expect(defaults.contentFilter.browserBlockerEnabled).toBe(false);
+    expect(defaults.contentFilter.scrollRealityCheckMinutes).toBe(0);
 
     const updated = {
       ...defaults,

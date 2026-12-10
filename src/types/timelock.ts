@@ -329,5 +329,4 @@ export type TimeLockNativeEventMap = {
   onScrollWarningTriggered: [{ packageName: string; continuousMinutes: number }];
   onPomodoroStateChanged: [{ active: boolean; isBreak: boolean; endsAtEpochMs: number }];
   onPermissionsUpdated: [{ deviceAdmin: boolean }];
-  onNavigateToHomeTab: [{ openHome: boolean }];
 };
