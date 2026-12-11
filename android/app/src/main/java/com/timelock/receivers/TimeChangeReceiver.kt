@@ -26,6 +26,13 @@ class TimeChangeReceiver : BroadcastReceiver() {
 
         val prefsStore = PrefsStore(context)
         val nowMs = System.currentTimeMillis()
+        val protectedState = prefsStore.isStrictModeLocked(nowMs) ||
+            prefsStore.isUninstallGuardActive(nowMs) ||
+            prefsStore.hasAnyConfiguredRules()
+        if (!protectedState) {
+            prefsStore.updateTimeCheckpoint(nowMs, SystemClock.elapsedRealtime())
+            return
+        }
         val tampered = prefsStore.checkAndRecordTimeTampering(
             wallClockMs = nowMs,
             elapsedRealtimeMs = SystemClock.elapsedRealtime()

@@ -23,14 +23,16 @@ class TimeLockDeviceAdmin : DeviceAdminReceiver() {
 
     override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
         val prefsStore = PrefsStore(context)
-        if (prefsStore.isStrictModeLocked()) {
+        val nowMs = System.currentTimeMillis()
+        if (prefsStore.isStrictModeLocked(nowMs) || prefsStore.isUninstallGuardActive(nowMs)) {
             TimeLockDbHelper.getInstance(context).insertTimelineEvent(
                 eventType = "TAMPER_DETECTED",
                 packageName = context.packageName,
                 title = "Admin Deactivation Attempted",
-                detail = "Blocked attempt to disable TimeLock Device Admin during Strict Mode"
+                detail = "Blocked attempt to disable TimeLock Device Admin until Sunday before 4:00 AM",
+                timestampMs = nowMs
             )
-            return "TimeLock Strict Mode is locked! Complete the emergency unlock challenge or wait for the lock timer before deactivating."
+            return "TimeLock Uninstall Guard is locked! Changes or uninstalls are allowed ONLY on Sunday morning before 4:00 AM."
         }
         return "Disabling Device Admin will allow TimeLock to be uninstalled."
     }

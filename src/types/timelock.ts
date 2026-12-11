@@ -220,6 +220,14 @@ export interface NativeRulesSnapshot {
   reelsUsedSeconds?: number;
   shortsUsedSeconds?: number;
   spotlightUsedSeconds?: number;
+  sundayEditWindowOpen?: boolean;
+  uninstallGuardArmed?: boolean;
+  bedtimeConfigured?: boolean;
+  bedtimeTimesConfigured?: boolean;
+  reelsConfigured?: boolean;
+  shortsConfigured?: boolean;
+  spotlightConfigured?: boolean;
+  goalConfigured?: boolean;
 }
 
 export interface TemporarySessionResult {

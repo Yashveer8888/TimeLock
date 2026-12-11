@@ -1,4 +1,8 @@
-import type { DayOfWeek, StudyScheduleRule } from '../types/timelock';
+import type {
+  BedtimeConfig,
+  DayOfWeek,
+  StudyScheduleRule,
+} from '../types/timelock';
 
 export function formatDurationMs(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -197,4 +201,61 @@ export function isScheduleActiveNow(
     (sched.daysOfWeek.includes(dayOfWeek) && nowMin >= startMin) ||
     (sched.daysOfWeek.includes(prevDayOfWeek) && nowMin < endMin)
   );
+}
+
+export function isSundayPre4AmWindow(nowMs = Date.now()): boolean {
+  const d = new Date(nowMs);
+  return d.getDay() === 0 && d.getHours() < 4;
+}
+
+export function formatNextSundayUnlockCountdown(nowMs = Date.now()): string {
+  const now = new Date(nowMs);
+  if (isSundayPre4AmWindow(nowMs)) {
+    const end = new Date(nowMs);
+    end.setHours(4, 0, 0, 0);
+    const minsLeft = Math.max(1, Math.ceil((end.getTime() - nowMs) / 60_000));
+    const hrs = Math.floor(minsLeft / 60);
+    const remMins = minsLeft % 60;
+    return hrs > 0
+      ? `Open now (closes in ${hrs}h ${remMins}m at 4:00 AM)`
+      : `Open now (closes in ${remMins}m at 4:00 AM)`;
+  }
+
+  const nextSun = new Date(nowMs);
+  const daysAhead = now.getDay() === 0 ? 7 : 7 - now.getDay();
+  nextSun.setDate(now.getDate() + daysAhead);
+  nextSun.setHours(0, 0, 0, 0);
+  const diffHours = Math.max(1, Math.ceil((nextSun.getTime() - nowMs) / 3_600_000));
+  const days = Math.floor(diffHours / 24);
+  const hrs = diffHours % 24;
+  return days > 0
+    ? `Locked until Sun 12:00 AM – 4:00 AM (in ${days}d ${hrs}h)`
+    : `Locked until Sun 12:00 AM – 4:00 AM (in ${hrs}h)`;
+}
+
+export function isBedtimeWindowActiveNow(
+  bedtime: BedtimeConfig,
+  nowMs = Date.now(),
+): boolean {
+  if (!bedtime.enabled) {
+    return false;
+  }
+  const now = new Date(nowMs);
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const sleepMin =
+    (bedtime.sleepHour * 60 +
+      bedtime.sleepMinute -
+      bedtime.windDownMinutesBeforeSleep +
+      1440) %
+    1440;
+  const wakeMin =
+    (bedtime.wakeHour * 60 +
+      bedtime.wakeMinute +
+      bedtime.windUpMinutesAfterWake) %
+    1440;
+
+  if (sleepMin <= wakeMin) {
+    return nowMin >= sleepMin && nowMin < wakeMin;
+  }
+  return nowMin >= sleepMin || nowMin < wakeMin;
 }

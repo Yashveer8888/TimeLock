@@ -96,6 +96,14 @@ const EMPTY_SNAPSHOT: NativeRulesSnapshot = {
   reelsUsedSeconds: 0,
   shortsUsedSeconds: 0,
   spotlightUsedSeconds: 0,
+  sundayEditWindowOpen: false,
+  uninstallGuardArmed: false,
+  bedtimeConfigured: false,
+  bedtimeTimesConfigured: false,
+  reelsConfigured: false,
+  shortsConfigured: false,
+  spotlightConfigured: false,
+  goalConfigured: false,
 };
 
 const TimeLockContext = createContext<TimeLockContextValue | null>(null);

@@ -39,6 +39,7 @@ import com.timelock.overlay.OverlayManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Calendar
+import java.util.Locale
 import java.util.Random
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.PI
@@ -299,8 +300,11 @@ class BlockerForegroundService : Service() {
             recalibrateTodayUsage(nowMs)
         }
 
-        // Check monotonic clock drift against wall clock only while Strict Mode is locked ON
-        if (prefsStore.isStrictModeLocked(nowMs)) {
+        // Check monotonic clock drift against wall clock when Strict Mode, Uninstall Guard, or configured rules are active
+        if (prefsStore.isStrictModeLocked(nowMs) ||
+            prefsStore.isUninstallGuardActive(nowMs) ||
+            prefsStore.hasAnyConfiguredRules()
+        ) {
             prefsStore.checkAndRecordTimeTampering(nowMs, SystemClock.elapsedRealtime())
         } else {
             prefsStore.updateTimeCheckpoint(nowMs, SystemClock.elapsedRealtime())
@@ -324,6 +328,9 @@ class BlockerForegroundService : Service() {
                 }
             }
         }
+
+        // Arm Anti-Uninstall Guard automatically whenever any daily limit or group limit completes today
+        checkAndArmQuotaExhaustedGuard(nowMs)
 
         // Track daily study minutes while inside active study schedule or Pomodoro focus block
         creditStudyTimeIfFocused(nowMs)
@@ -381,11 +388,11 @@ class BlockerForegroundService : Service() {
 
         val appName = getAppLabel(pkg)
 
-        // 2. Active Pomodoro Focus session (auto-blocks all non-essential apps by default)
+        // 2. Active Pomodoro Focus session (allows ONLY Phone, Contacts, Notes, Calculator, PDF Reader & WhatsApp)
         val pomo = pomodoroRule
         if (pomo.active && !pomo.isBreak && nowMs < pomo.endsAtEpochMs) {
             val isTarget = if (pomo.blockNonEssential) {
-                !whitelistedPackages.contains(pkg)
+                !isPomodoroEssentialAllowed(pkg, appName)
             } else if (pomo.blockedPackages.isNotEmpty()) {
                 pomo.blockedPackages.contains(pkg)
             } else {
@@ -401,7 +408,7 @@ class BlockerForegroundService : Service() {
                     appName = appName,
                     title = "$appName blocked during $taskLabel",
                     subtitle = if (pomo.blockNonEssential) {
-                        "All non-essential apps are paused for \"$taskLabel\" ($minsLeft min left)."
+                        "Only Phone, Contacts, Notes, Calculator, PDF Reader & WhatsApp are allowed during \"$taskLabel\" ($minsLeft min left)."
                     } else {
                         "Pomodoro focus session \"$taskLabel\" in progress ($minsLeft min left)."
                     },
@@ -482,11 +489,13 @@ class BlockerForegroundService : Service() {
             }
         }
 
-        // 6. Time tampering penalty (only enforced while Strict Mode is ON)
+        // 6. Time tampering penalty (enforced while Strict Mode or Uninstall Guard is active)
         val limitRule = appLimits.firstOrNull { it.enabled && it.packageName == pkg }
-        val groupRule = appGroups.firstOrNull { it.enabled && it.packageNames.contains(pkg) }
-        if ((limitRule != null || groupRule != null) &&
-            prefsStore.isStrictModeLocked(nowMs) &&
+        val matchingGroups = appGroups.filter {
+            it.enabled && it.combinedDailyLimitMinutes > 0 && it.packageNames.contains(pkg)
+        }
+        if ((limitRule != null || matchingGroups.isNotEmpty()) &&
+            (prefsStore.isStrictModeLocked(nowMs) || prefsStore.isUninstallGuardActive(nowMs)) &&
             prefsStore.isTimeTamperPenaltyActive(nowMs)
         ) {
             return OverlayManager.OverlayRequest(
@@ -494,17 +503,18 @@ class BlockerForegroundService : Service() {
                 packageName = pkg,
                 appName = appName,
                 title = "Strict Mode Time Tamper Lock",
-                subtitle = "TimeLock locked restricted apps because system time was modified during Strict Mode.",
+                subtitle = "TimeLock locked restricted apps because system time was modified.",
                 badgeText = "STRICT LOCK",
                 allowEmergencyBreak = false
             )
         }
 
-        // 7. Combined App Group Daily Limit
-        if (groupRule != null && groupRule.combinedDailyLimitMinutes > 0) {
+        // 7. Combined App Group Daily Limit (checks all overlapping enabled bundles containing this app)
+        for (groupRule in matchingGroups) {
             val groupUsedMs = groupRule.packageNames.sumOf { usageTotalsMs[it] ?: 0L }
             val groupLimitMs = groupRule.combinedDailyLimitMinutes * 60_000L
             if (groupUsedMs >= groupLimitMs) {
+                prefsStore.markQuotaExhaustedToday(nowMs)
                 val usedMin = (groupUsedMs / 60_000L).toInt()
                 return OverlayManager.OverlayRequest(
                     mode = OverlayManager.Mode.HARD_LOCK,
@@ -526,6 +536,7 @@ class BlockerForegroundService : Service() {
             val usedMin = (usedMs / 60_000L).toInt()
 
             if (usedMs >= limitMs) {
+                prefsStore.markQuotaExhaustedToday(nowMs)
                 return OverlayManager.OverlayRequest(
                     mode = OverlayManager.Mode.HARD_LOCK,
                     packageName = pkg,
@@ -1277,5 +1288,99 @@ class BlockerForegroundService : Service() {
             "com.android.permissioncontroller",
             "com.google.android.permissioncontroller"
         )
+
+        private val POMODORO_ESSENTIAL_PACKAGES = setOf(
+            // Phone / Dialer
+            "com.google.android.dialer",
+            "com.android.dialer",
+            "com.samsung.android.dialer",
+            "com.android.phone",
+            "com.android.server.telecom",
+            "com.android.incallui",
+            // Contacts
+            "com.google.android.contacts",
+            "com.android.contacts",
+            "com.miui.contacts",
+            "com.samsung.android.app.contacts",
+            "com.oplus.contacts",
+            "com.oneplus.contacts",
+            "com.asus.contacts",
+            // Notes
+            "com.google.android.keep",
+            "com.miui.notes",
+            "com.samsung.android.app.notes",
+            "com.oneplus.note",
+            "com.coloros.note",
+            "com.vivo.notes",
+            "com.asus.note",
+            "com.microsoft.office.onenote",
+            "com.evernote",
+            "md.obsidian",
+            "notion.id",
+            "com.simplenote.android",
+            "com.standardnotes",
+            "com.automattic.simplenote",
+            // Calculator
+            "com.google.android.calculator",
+            "com.android.calculator2",
+            "com.miui.calculator",
+            "com.sec.android.app.popupcalculator",
+            "com.oneplus.calculator",
+            "com.coloros.calculator",
+            "com.vivo.calculator",
+            // PDF Reader / Document Viewer
+            "com.adobe.reader",
+            "com.google.android.apps.pdfviewer",
+            "com.google.android.apps.docs",
+            "cn.wps.moffice_eng",
+            "cn.wps.xiaomi.abroad.lite",
+            "com.miui.document",
+            "com.xodo.pdf.reader",
+            "org.readera",
+            "com.foxit.mobile.pdf.lite",
+            "com.pdfreader.pdfviewer",
+            "com.ilovepdf.www",
+            "com.intsig.camscanner",
+            "com.microsoft.office.officehubrow",
+            // WhatsApp
+            "com.whatsapp",
+            "com.whatsapp.w4b"
+        )
+    }
+
+    private fun isPomodoroEssentialAllowed(pkg: String, appName: String): Boolean {
+        if (POMODORO_ESSENTIAL_PACKAGES.contains(pkg)) return true
+        val pkgLower = pkg.lowercase(Locale.US)
+        val labelLower = appName.lowercase(Locale.US)
+        if (pkgLower.contains("pdf") || labelLower.contains("pdf")) return true
+        return labelLower == "notes" ||
+            labelLower == "note" ||
+            labelLower == "calculator" ||
+            labelLower == "contacts" ||
+            labelLower == "phone" ||
+            labelLower == "whatsapp"
+    }
+
+    private fun checkAndArmQuotaExhaustedGuard(nowMs: Long) {
+        if (prefsStore.hasExhaustedQuotaToday(nowMs)) {
+            return
+        }
+        val appExhausted = appLimits.any { rule ->
+            rule.enabled &&
+                rule.dailyLimitMinutes > 0 &&
+                (usageTotalsMs[rule.packageName] ?: 0L) >= rule.dailyLimitMinutes * 60_000L
+        }
+        if (appExhausted) {
+            prefsStore.markQuotaExhaustedToday(nowMs)
+            return
+        }
+        val groupExhausted = appGroups.any { group ->
+            group.enabled &&
+                group.combinedDailyLimitMinutes > 0 &&
+                group.packageNames.sumOf { usageTotalsMs[it] ?: 0L } >= group.combinedDailyLimitMinutes * 60_000L
+        }
+        if (groupExhausted) {
+            prefsStore.markQuotaExhaustedToday(nowMs)
+        }
     }
 }

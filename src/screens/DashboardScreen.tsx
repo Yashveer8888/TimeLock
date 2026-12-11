@@ -25,6 +25,7 @@ import {
   formatMinutesCompact,
   formatMinutesToHHMM,
   formatTimestampClock,
+  isSundayPre4AmWindow,
   parseHHMMToMinutes,
 } from '../utils/formatters';
 
@@ -189,7 +190,21 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = React.memo(({
     setExamModalVisible(false);
   };
 
+  const sundayWindowOpen =
+    nativeSnapshot.sundayEditWindowOpen ??
+    (isSundayPre4AmWindow() && !nativeSnapshot.timeTamperActive);
+  const isGoalLocked =
+    !sundayWindowOpen &&
+    (nativeSnapshot.goalConfigured ?? rules.dailyGoal.targetMinutes !== 240);
+
   const openGoalModal = () => {
+    if (isGoalLocked) {
+      Alert.alert(
+        'Goal Locked Until Sunday',
+        'Once set, Daily Study Goal can only be updated on Sunday morning before 4:00 AM.',
+      );
+      return;
+    }
     setGoalInputHHMM(formatMinutesToHHMM(rules.dailyGoal.targetMinutes));
     setGoalModalVisible(true);
   };
@@ -257,6 +272,8 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = React.memo(({
           <Text style={styles.subtitle}>
             {nativeSnapshot.strictModeLocked
               ? 'Strict Mode Locked • Anti-Bypass Active'
+              : nativeSnapshot.uninstallGuardArmed
+              ? 'Uninstall Guard Active until Sunday < 4 AM'
               : permissions.monitoringServiceRunning
               ? 'Real-time Shield Active'
               : 'Protection Paused'}
@@ -469,7 +486,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = React.memo(({
             </Text>
             <Text style={styles.pomoActiveSub}>
               {(pomo.blockNonEssential ?? true)
-                ? 'Blocking ALL non-essential apps automatically'
+                ? 'Only Phone, Contacts, Notes, Calculator, PDF Reader & WhatsApp open'
                 : 'Blocking limited apps only'}
             </Text>
           </View>
@@ -733,8 +750,8 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = React.memo(({
                   Block All Non-Essential Apps
                 </Text>
                 <Text style={styles.promptSwitchDesc}>
-                  Auto-locks social, games, and distracting apps; keeps Study
-                  Whitelist open.
+                  Blocks all other apps automatically; allows only Phone,
+                  Contacts, Notes, Calculator, PDF Reader & WhatsApp.
                 </Text>
               </View>
               <Switch

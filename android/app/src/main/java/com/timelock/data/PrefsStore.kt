@@ -95,10 +95,25 @@ class PrefsStore(context: Context) {
             }
         }
 
+        if (!isSundayUpdateWindowOpen(nowMs)) {
+            val sundayViolation = detectSundayOnlyModificationViolation(current, incoming, nowMs)
+            if (sundayViolation != null) {
+                return SyncResult(
+                    success = false,
+                    strictModeRejected = true,
+                    reason = sundayViolation,
+                    syncedAtMs = getLastRulesSyncMs(),
+                    effectiveRulesJson = currentRaw
+                )
+            }
+        }
+
         val normalizedJson = incoming.toString()
         val editor = prefs.edit()
             .putString(KEY_RULES_BUNDLE_JSON, normalizedJson)
             .putLong(KEY_LAST_RULES_SYNC_MS, nowMs)
+
+        updateConfiguredRuleFlags(current, incoming, editor, nowMs)
 
         // Materialize fast-access keys for 1-second polling & AccessibilityService hot paths
         incoming.optJSONObject("strictMode")?.let { strict ->
@@ -380,6 +395,103 @@ class PrefsStore(context: Context) {
         return prefs.getLong(KEY_TAMPER_LOCK_UNTIL_MS, 0L) > nowMs
     }
 
+    fun isSundayUpdateWindowOpen(nowMs: Long = System.currentTimeMillis()): Boolean {
+        return isSundayPre4AmWindow(nowMs) && !isTimeTamperPenaltyActive(nowMs)
+    }
+
+    @Synchronized
+    fun markQuotaExhaustedToday(nowMs: Long = System.currentTimeMillis()) {
+        val todayKey = todayDateKey(nowMs)
+        val storedKey = prefs.getString(KEY_QUOTA_EXHAUSTED_DATE_KEY, "") ?: ""
+        val alreadyArmed = prefs.getBoolean(KEY_UNINSTALL_GUARD_ARMED, false)
+        if (storedKey == todayKey && alreadyArmed) return
+        prefs.edit()
+            .putString(KEY_QUOTA_EXHAUSTED_DATE_KEY, todayKey)
+            .putBoolean(KEY_UNINSTALL_GUARD_ARMED, true)
+            .apply()
+    }
+
+    fun hasExhaustedQuotaToday(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val todayKey = todayDateKey(nowMs)
+        if ((prefs.getString(KEY_QUOTA_EXHAUSTED_DATE_KEY, "") ?: "") == todayKey) {
+            return true
+        }
+        val cf = runCatching { JSONObject(getContentFilterJson()) }.getOrNull() ?: return false
+        val (reelsSec, shortsSec, spotlightSec) = getShortVideoUsageTodaySeconds(nowMs)
+        val reelsLimit = cf.optInt("reelsLimitMinutes", 0)
+        val shortsLimit = cf.optInt("shortsLimitMinutes", 0)
+        val spotlightLimit = cf.optInt("spotlightLimitMinutes", 0)
+        return (cf.optBoolean("blockReels", false) && reelsLimit > 0 && reelsSec >= reelsLimit * 60) ||
+            (cf.optBoolean("blockShorts", false) && shortsLimit > 0 && shortsSec >= shortsLimit * 60) ||
+            (cf.optBoolean("blockSpotlight", false) && spotlightLimit > 0 && spotlightSec >= spotlightLimit * 60)
+    }
+
+    @Synchronized
+    fun isUninstallGuardActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (isStrictModeLocked(nowMs) || isTimeTamperPenaltyActive(nowMs)) {
+            return true
+        }
+        if (isSundayPre4AmWindow(nowMs)) {
+            if (prefs.getBoolean(KEY_UNINSTALL_GUARD_ARMED, false)) {
+                prefs.edit().putBoolean(KEY_UNINSTALL_GUARD_ARMED, false).apply()
+            }
+            return false
+        }
+        return prefs.getBoolean(KEY_UNINSTALL_GUARD_ARMED, false) || hasExhaustedQuotaToday(nowMs)
+    }
+
+    fun hasAnyConfiguredRules(): Boolean {
+        if (prefs.getBoolean(KEY_BEDTIME_CONFIGURED, false) ||
+            prefs.getBoolean(KEY_BEDTIME_TIMES_CONFIGURED, false) ||
+            prefs.getBoolean(KEY_REELS_CONFIGURED, false) ||
+            prefs.getBoolean(KEY_SHORTS_CONFIGURED, false) ||
+            prefs.getBoolean(KEY_SPOTLIGHT_CONFIGURED, false) ||
+            prefs.getBoolean(KEY_GOAL_CONFIGURED, false)
+        ) {
+            return true
+        }
+        val limits = runCatching { JSONArray(getAppLimitsJson()) }.getOrNull()
+        if (limits != null && limits.length() > 0) return true
+        val groups = runCatching { JSONArray(getAppGroupsJson()) }.getOrNull()
+        if (groups != null && groups.length() > 0) return true
+        val schedules = runCatching { JSONArray(getSchedulesJson()) }.getOrNull()
+        if (schedules != null && schedules.length() > 0) return true
+        val bedtime = runCatching { JSONObject(getBedtimeJson()) }.getOrNull()
+        return bedtime?.optBoolean("enabled", false) == true
+    }
+
+    fun isBedtimeConfigured(): Boolean {
+        if (prefs.getBoolean(KEY_BEDTIME_CONFIGURED, false)) return true
+        val bedtime = runCatching { JSONObject(getBedtimeJson()) }.getOrNull()
+        return bedtime?.optBoolean("enabled", false) == true
+    }
+
+    fun isBedtimeTimesConfigured(): Boolean {
+        if (prefs.getBoolean(KEY_BEDTIME_TIMES_CONFIGURED, false)) return true
+        return isBedtimeConfigured()
+    }
+
+    fun isShortCategoryConfigured(category: String): Boolean {
+        val cf = runCatching { JSONObject(getContentFilterJson()) }.getOrNull()
+        return when (category) {
+            "reels" -> prefs.getBoolean(KEY_REELS_CONFIGURED, false) ||
+                (cf?.optInt("reelsLimitMinutes", 0) ?: 0) > 0 ||
+                cf?.optBoolean("blockReels", true) == false
+            "shorts" -> prefs.getBoolean(KEY_SHORTS_CONFIGURED, false) ||
+                (cf?.optInt("shortsLimitMinutes", 0) ?: 0) > 0 ||
+                cf?.optBoolean("blockShorts", true) == false
+            "spotlight" -> prefs.getBoolean(KEY_SPOTLIGHT_CONFIGURED, false) ||
+                (cf?.optInt("spotlightLimitMinutes", 0) ?: 0) > 0 ||
+                cf?.optBoolean("blockSpotlight", true) == false
+            else -> false
+        }
+    }
+
+    fun isDailyGoalConfigured(): Boolean {
+        if (prefs.getBoolean(KEY_GOAL_CONFIGURED, false)) return true
+        return prefs.getInt(KEY_DAILY_GOAL_MINUTES, 240) != 240
+    }
+
     @Synchronized
     fun setActiveContextTrigger(profileId: String?, reason: String?) {
         prefs.edit()
@@ -541,6 +653,7 @@ class PrefsStore(context: Context) {
             val curLimitMin = curLimitObj.optInt("dailyLimitMinutes", 0)
             val usedMs = todayAppUsageMs[pkg] ?: 0L
             if (curLimitMin > 0 && usedMs >= curLimitMin * 60_000L) {
+                markQuotaExhaustedToday(nowMs)
                 val label = curLimitObj.optString("appName", pkg)
                 val incLimitObj = incLimitsMap[pkg]
                     ?: return "Daily limit for $label (${curLimitMin}m) is already used up today — locked until tomorrow."
@@ -563,6 +676,7 @@ class PrefsStore(context: Context) {
             val curPkgs = jsonArrayStringSet(curGroupObj.optJSONArray("packageNames"))
             val groupUsedMs = curPkgs.sumOf { todayAppUsageMs[it] ?: 0L }
             if (curLimitMin > 0 && groupUsedMs >= curLimitMin * 60_000L) {
+                markQuotaExhaustedToday(nowMs)
                 val groupName = curGroupObj.optString("name", "Bundle")
                 val incGroupObj = incGroupsMap[id]
                     ?: return "Bundle '$groupName' daily limit (${curLimitMin}m) is reached today — cannot delete until tomorrow."
@@ -619,6 +733,7 @@ class PrefsStore(context: Context) {
                 if (!curFilter.optBoolean(t.enabledKey, false)) continue
                 val curLimitMin = curFilter.optInt(t.limitKey, 0)
                 if (curLimitMin > 0 && t.usedSeconds >= curLimitMin * 60) {
+                    markQuotaExhaustedToday(nowMs)
                     if (incFilter == null || !incFilter.optBoolean(t.enabledKey, false)) {
                         return "${t.label} watch limit (${curLimitMin}m) is complete today — cannot turn off until tomorrow."
                     }
@@ -629,7 +744,178 @@ class PrefsStore(context: Context) {
             }
         }
 
+        // 5. Sleep & Morning Guard (Bedtime & Wind-Down) cannot be disabled or edited while actively running
+        val curBedtime = current.optJSONObject("bedtime")
+        val incBedtime = incoming.optJSONObject("bedtime")
+        if (curBedtime != null &&
+            curBedtime.optBoolean("enabled", false) &&
+            isBedtimeActiveAt(curBedtime, nowMs) &&
+            !isSundayUpdateWindowOpen(nowMs)
+        ) {
+            if (incBedtime == null || !incBedtime.optBoolean("enabled", false)) {
+                return "Sleep & Morning Guard is actively running right now — cannot turn off until it ends."
+            }
+            if (!sameBedtimeWindow(curBedtime, incBedtime)) {
+                return "Sleep & Morning Guard is actively running right now — sleep/wake times cannot be changed until it ends."
+            }
+        }
+
         return null
+    }
+
+    /**
+     * Enforces weekly rule modification window: once App Limits, App Groups, Short-Video Quotas,
+     * Schedules, Sleep & Morning Guard, or Daily Study Goal are set, updates/removals are permitted
+     * ONLY on Sunday mornings before 4:00 AM (00:00–03:59) without clock tampering.
+     */
+    private fun detectSundayOnlyModificationViolation(
+        current: JSONObject,
+        incoming: JSONObject,
+        nowMs: Long
+    ): String? {
+        // 1. Existing individual app limits (adding a brand-new limit stays permitted)
+        val curLimitsMap = indexLimitsByPackage(current.optJSONArray("appLimits"))
+        val incLimitsMap = indexLimitsByPackage(incoming.optJSONArray("appLimits"))
+        for ((pkg, curLimitObj) in curLimitsMap) {
+            val label = curLimitObj.optString("appName", pkg)
+            val incLimitObj = incLimitsMap[pkg]
+                ?: return "Daily limit for $label can only be removed on Sunday before 4:00 AM."
+            if (incLimitObj.optBoolean("enabled", true) != curLimitObj.optBoolean("enabled", true)) {
+                return "Daily limit for $label can only be turned ON/OFF on Sunday before 4:00 AM."
+            }
+            if (incLimitObj.optInt("dailyLimitMinutes", 0) != curLimitObj.optInt("dailyLimitMinutes", 0)) {
+                return "Daily limit for $label is locked — updates are only permitted on Sunday before 4:00 AM."
+            }
+        }
+
+        // 2. Existing combined app groups
+        val curGroupsMap = indexById(current.optJSONArray("appGroups"))
+        val incGroupsMap = indexById(incoming.optJSONArray("appGroups"))
+        for ((id, curGroupObj) in curGroupsMap) {
+            val groupName = curGroupObj.optString("name", "Bundle")
+            val incGroupObj = incGroupsMap[id]
+                ?: return "App bundle '$groupName' can only be removed on Sunday before 4:00 AM."
+            if (incGroupObj.optBoolean("enabled", true) != curGroupObj.optBoolean("enabled", true) ||
+                incGroupObj.optInt("combinedDailyLimitMinutes", 0) != curGroupObj.optInt("combinedDailyLimitMinutes", 0) ||
+                incGroupObj.optString("name", "") != curGroupObj.optString("name", "") ||
+                jsonArrayStringSet(incGroupObj.optJSONArray("packageNames")) != jsonArrayStringSet(curGroupObj.optJSONArray("packageNames"))
+            ) {
+                return "App bundle '$groupName' is locked — updates are only permitted on Sunday before 4:00 AM."
+            }
+        }
+
+        // 3. Existing focus schedules
+        val curSchedules = indexById(current.optJSONArray("schedules"))
+        val incSchedules = indexById(incoming.optJSONArray("schedules"))
+        for ((id, curSched) in curSchedules) {
+            val name = curSched.optString("name", "Schedule")
+            val incSched = incSchedules[id]
+                ?: return "Schedule '$name' can only be deleted on Sunday before 4:00 AM."
+            if (incSched.optBoolean("enabled", true) != curSched.optBoolean("enabled", true) ||
+                incSched.optString("mode", "block_selected") != curSched.optString("mode", "block_selected") ||
+                !sameScheduleWindow(curSched, incSched)
+            ) {
+                return "Schedule '$name' is locked — updates are only permitted on Sunday before 4:00 AM."
+            }
+        }
+
+        // 4. Short-video quotas (Reels / Shorts / Spotlight) once set
+        val curFilter = current.optJSONObject("contentFilter")
+        val incFilter = incoming.optJSONObject("contentFilter")
+        if (curFilter != null && incFilter != null) {
+            val shortChecks = listOf(
+                Triple("reels", "blockReels" to "reelsLimitMinutes", "Instagram Reels"),
+                Triple("shorts", "blockShorts" to "shortsLimitMinutes", "YouTube Shorts"),
+                Triple("spotlight", "blockSpotlight" to "spotlightLimitMinutes", "Snapchat Spotlight")
+            )
+            for ((cat, keys, label) in shortChecks) {
+                if (!isShortCategoryConfigured(cat)) continue
+                val (enabledKey, limitKey) = keys
+                if (incFilter.optBoolean(enabledKey, true) != curFilter.optBoolean(enabledKey, true) ||
+                    incFilter.optInt(limitKey, 0) != curFilter.optInt(limitKey, 0)
+                ) {
+                    return "$label limit is locked — updates are only permitted on Sunday before 4:00 AM."
+                }
+            }
+        }
+
+        // 5. Sleep & Morning Guard once configured/enabled
+        val curBedtime = current.optJSONObject("bedtime")
+        val incBedtime = incoming.optJSONObject("bedtime")
+        if (curBedtime != null && incBedtime != null) {
+            if (isBedtimeConfigured() &&
+                incBedtime.optBoolean("enabled", false) != curBedtime.optBoolean("enabled", false)
+            ) {
+                return "Sleep & Morning Guard ON/OFF can only be changed on Sunday before 4:00 AM."
+            }
+            if (isBedtimeTimesConfigured() && !sameBedtimeWindow(curBedtime, incBedtime)) {
+                return "Sleep & Morning Guard times are locked — updates are only permitted on Sunday before 4:00 AM."
+            }
+        }
+
+        // 6. Daily Study Goal once set
+        val curGoal = current.optJSONObject("dailyGoal")?.optInt("targetMinutes", 240) ?: 240
+        val incGoal = incoming.optJSONObject("dailyGoal")?.optInt("targetMinutes", 240) ?: 240
+        if (isDailyGoalConfigured() && incGoal != curGoal) {
+            return "Daily Study Goal is locked — updates are only permitted on Sunday before 4:00 AM."
+        }
+
+        return null
+    }
+
+    private fun updateConfiguredRuleFlags(
+        current: JSONObject,
+        incoming: JSONObject,
+        editor: SharedPreferences.Editor,
+        nowMs: Long
+    ) {
+        val sundayOpen = isSundayUpdateWindowOpen(nowMs)
+
+        val curFilter = current.optJSONObject("contentFilter")
+        val incFilter = incoming.optJSONObject("contentFilter")
+        if (incFilter != null) {
+            val shortMap = listOf(
+                Triple(KEY_REELS_CONFIGURED, "blockReels", "reelsLimitMinutes"),
+                Triple(KEY_SHORTS_CONFIGURED, "blockShorts", "shortsLimitMinutes"),
+                Triple(KEY_SPOTLIGHT_CONFIGURED, "blockSpotlight", "spotlightLimitMinutes")
+            )
+            for ((prefKey, enabledKey, limitKey) in shortMap) {
+                val incEnabled = incFilter.optBoolean(enabledKey, true)
+                val incLimit = incFilter.optInt(limitKey, 0)
+                val curEnabled = curFilter?.optBoolean(enabledKey, true) ?: true
+                val curLimit = curFilter?.optInt(limitKey, 0) ?: 0
+                if (sundayOpen && incEnabled && incLimit == 0) {
+                    editor.putBoolean(prefKey, false)
+                } else if (incLimit > 0 || !incEnabled || incLimit != curLimit || incEnabled != curEnabled) {
+                    editor.putBoolean(prefKey, true)
+                }
+            }
+        }
+
+        val curBedtime = current.optJSONObject("bedtime")
+        val incBedtime = incoming.optJSONObject("bedtime")
+        if (incBedtime != null) {
+            val incEnabled = incBedtime.optBoolean("enabled", false)
+            if (sundayOpen && !incEnabled) {
+                editor.putBoolean(KEY_BEDTIME_CONFIGURED, false)
+                if (curBedtime == null || sameBedtimeWindow(curBedtime, incBedtime)) {
+                    editor.putBoolean(KEY_BEDTIME_TIMES_CONFIGURED, false)
+                }
+            } else {
+                if (incEnabled) {
+                    editor.putBoolean(KEY_BEDTIME_CONFIGURED, true)
+                    editor.putBoolean(KEY_BEDTIME_TIMES_CONFIGURED, true)
+                } else if (curBedtime != null && !sameBedtimeWindow(curBedtime, incBedtime)) {
+                    editor.putBoolean(KEY_BEDTIME_TIMES_CONFIGURED, true)
+                }
+            }
+        }
+
+        val curGoal = current.optJSONObject("dailyGoal")?.optInt("targetMinutes", 240) ?: 240
+        val incGoal = incoming.optJSONObject("dailyGoal")?.optInt("targetMinutes", 240) ?: 240
+        if (incGoal != curGoal || incGoal != 240) {
+            editor.putBoolean(KEY_GOAL_CONFIGURED, !sundayOpen || incGoal != 240)
+        }
     }
 
     /**
@@ -759,6 +1045,37 @@ class PrefsStore(context: Context) {
         a.optJSONArray("daysOfWeek")?.let { arr -> for (i in 0 until arr.length()) daysA.add(arr.optInt(i)) }
         b.optJSONArray("daysOfWeek")?.let { arr -> for (i in 0 until arr.length()) daysB.add(arr.optInt(i)) }
         return daysA == daysB
+    }
+
+    private fun sameBedtimeWindow(a: JSONObject, b: JSONObject): Boolean {
+        return a.optInt("sleepHour", 23) == b.optInt("sleepHour", 23) &&
+            a.optInt("sleepMinute", 0) == b.optInt("sleepMinute", 0) &&
+            a.optInt("wakeHour", 7) == b.optInt("wakeHour", 7) &&
+            a.optInt("wakeMinute", 0) == b.optInt("wakeMinute", 0) &&
+            a.optInt("windDownMinutesBeforeSleep", 60) == b.optInt("windDownMinutesBeforeSleep", 60) &&
+            a.optInt("windUpMinutesAfterWake", 30) == b.optInt("windUpMinutesAfterWake", 30)
+    }
+
+    private fun isBedtimeActiveAt(bedtime: JSONObject, nowMs: Long): Boolean {
+        if (!bedtime.optBoolean("enabled", false)) return false
+        val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
+        val nowMin = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+        val sleepMin = (
+            bedtime.optInt("sleepHour", 23) * 60 +
+                bedtime.optInt("sleepMinute", 0) -
+                bedtime.optInt("windDownMinutesBeforeSleep", 60) +
+                1440
+            ) % 1440
+        val wakeMin = (
+            bedtime.optInt("wakeHour", 7) * 60 +
+                bedtime.optInt("wakeMinute", 0) +
+                bedtime.optInt("windUpMinutesAfterWake", 30)
+            ) % 1440
+        return if (sleepMin <= wakeMin) {
+            nowMin in sleepMin until wakeMin
+        } else {
+            nowMin >= sleepMin || nowMin < wakeMin
+        }
     }
 
     private fun isScheduleActiveAt(s: JSONObject, nowMs: Long): Boolean {
@@ -924,6 +1241,20 @@ class PrefsStore(context: Context) {
         private const val KEY_REELS_USED_MS_TODAY = "reels_used_ms_today"
         private const val KEY_SHORTS_USED_MS_TODAY = "shorts_used_ms_today"
         private const val KEY_SPOTLIGHT_USED_MS_TODAY = "spotlight_used_ms_today"
+        private const val KEY_QUOTA_EXHAUSTED_DATE_KEY = "quota_exhausted_date_key"
+        private const val KEY_UNINSTALL_GUARD_ARMED = "uninstall_guard_armed"
+        private const val KEY_BEDTIME_CONFIGURED = "bedtime_configured"
+        private const val KEY_BEDTIME_TIMES_CONFIGURED = "bedtime_times_configured"
+        private const val KEY_REELS_CONFIGURED = "reels_configured"
+        private const val KEY_SHORTS_CONFIGURED = "shorts_configured"
+        private const val KEY_SPOTLIGHT_CONFIGURED = "spotlight_configured"
+        private const val KEY_GOAL_CONFIGURED = "goal_configured"
+
+        fun isSundayPre4AmWindow(nowMs: Long = System.currentTimeMillis()): Boolean {
+            val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
+            return cal.get(Calendar.DAY_OF_WEEK) == Calendar.SUNDAY &&
+                cal.get(Calendar.HOUR_OF_DAY) < 4
+        }
 
         fun todayDateKey(nowMs: Long = System.currentTimeMillis()): String {
             val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)

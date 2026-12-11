@@ -122,16 +122,30 @@ class SmartAccessibilityService : AccessibilityService() {
         if (pkg == packageName) return
 
         val nowMs = System.currentTimeMillis()
+        val strictLocked = prefsStore.isStrictModeLocked(nowMs)
+        val uninstallGuarded = strictLocked || prefsStore.isUninstallGuardActive(nowMs)
+        val dateTimeGuarded = uninstallGuarded ||
+            (!prefsStore.isSundayUpdateWindowOpen(nowMs) && prefsStore.hasAnyConfiguredRules())
 
-        // 1. Strict Mode Settings / Uninstall / Date-Time Guard (always enforced even during emergency break)
-        if (prefsStore.isStrictModeLocked(nowMs) && SETTINGS_AND_INSTALLER_PACKAGES.contains(pkg)) {
-            if (checkAndBlockProtectedSettings(pkg, event.className?.toString(), nowMs)) {
+        // 1. Uninstall / App Info / App Manager / Settings / Date-Time Guard
+        // Active during Strict Mode, after any limit is completed (until Sunday < 4 AM), or for Date/Time tamper protection
+        val inProtectedContainer = SETTINGS_AND_INSTALLER_PACKAGES.contains(pkg) || isLauncherPackage(pkg)
+        if ((uninstallGuarded || dateTimeGuarded) && inProtectedContainer) {
+            if (
+                checkAndBlockProtectedSettings(
+                    pkg = pkg,
+                    eventClassName = event.className?.toString(),
+                    nowMs = nowMs,
+                    uninstallGuarded = uninstallGuarded,
+                    dateTimeGuarded = dateTimeGuarded
+                )
+            ) {
                 return
             }
         }
 
         // 2. Split-Screen & Floating Multi-Window Guard (only when Strict Mode is ON)
-        if (prefsStore.isStrictModeLocked(nowMs) && prefsStore.isSplitScreenBlocked()) {
+        if (strictLocked && prefsStore.isSplitScreenBlocked()) {
             if (checkAndBlockMultiWindowBypass(nowMs)) {
                 return
             }
@@ -543,18 +557,20 @@ class SmartAccessibilityService : AccessibilityService() {
         )
     }
 
-    // ---- Strict Mode Settings & Multi-Window Guards ----
+    // ---- Strict Mode Settings, Uninstall & Multi-Window Guards ----
 
     private fun checkAndBlockProtectedSettings(
         pkg: String,
         eventClassName: String?,
-        nowMs: Long
+        nowMs: Long,
+        uninstallGuarded: Boolean,
+        dateTimeGuarded: Boolean
     ): Boolean {
         if (nowMs - lastSettingsGuardMs < SETTINGS_GUARD_COOLDOWN_MS) return false
         val root = rootInActiveWindow ?: return false
         try {
-            val collectedTexts = ArrayList<String>(96)
-            collectWindowTexts(root, collectedTexts, maxNodes = 240)
+            val collectedTexts = ArrayList<String>(128)
+            collectWindowTexts(root, collectedTexts, maxNodes = 260)
             val joined = collectedTexts.joinToString(" | ").lowercase(Locale.US)
             val clsLower = eventClassName?.lowercase(Locale.US).orEmpty()
 
@@ -563,39 +579,78 @@ class SmartAccessibilityService : AccessibilityService() {
                 joined.contains("timelock uninstall guard") ||
                 joined.contains("com.timelock")
 
-            val sensitiveSettingsScreen =
-                clsLower.contains("deviceadminadd") ||
-                    joined.contains("force stop") ||
+            val activatingAdminPrompt =
+                clsLower.contains("deviceadminadd") &&
+                    joined.contains("activate this device admin")
+
+            val launcherPkg = isLauncherPackage(pkg)
+
+            val shouldBlockUninstallOrAppInfo = if (!uninstallGuarded || activatingAdminPrompt) {
+                false
+            } else if (launcherPkg) {
+                // On Launchers (e.g. MIUI Home long-press / uninstall confirmation), block only explicit action dialogs
+                mentionsTimeLock && (
                     joined.contains("uninstall") ||
-                    joined.contains("deactivate") ||
-                    joined.contains("remove active admin") ||
-                    joined.contains("device admin") ||
-                    joined.contains("accessibility") ||
-                    joined.contains("display over other apps") ||
-                    joined.contains("usage access") ||
-                    joined.contains("clear storage") ||
-                    joined.contains("clear data")
+                        joined.contains("do you want to") ||
+                        joined.contains("app info") ||
+                        joined.contains("delete") ||
+                        joined.contains("remove")
+                    )
+            } else {
+                val sensitiveSettingsScreen =
+                    clsLower.contains("deviceadminadd") ||
+                        joined.contains("uninstall") ||
+                        joined.contains("app info") ||
+                        joined.contains("app details") ||
+                        joined.contains("manage apps") ||
+                        joined.contains("force stop") ||
+                        joined.contains("deactivate") ||
+                        joined.contains("remove active admin") ||
+                        joined.contains("device admin") ||
+                        joined.contains("accessibility") ||
+                        joined.contains("display over other apps") ||
+                        joined.contains("appear on top") ||
+                        joined.contains("usage access") ||
+                        joined.contains("clear storage") ||
+                        joined.contains("clear data") ||
+                        joined.contains("clear all data") ||
+                        joined.contains("autostart") ||
+                        joined.contains("battery saver")
+                mentionsTimeLock && sensitiveSettingsScreen
+            }
 
-            val dateTimeTamperScreen =
-                pkg == "com.android.settings" &&
-                    (joined.contains("set time automatically") ||
-                        joined.contains("use network-provided time") ||
-                        joined.contains("automatic date & time") ||
-                        joined.contains("set date") ||
-                        joined.contains("set time") ||
-                        joined.contains("select time zone"))
+            val dateTimeTamperScreen = dateTimeGuarded &&
+                !launcherPkg &&
+                (pkg == "com.android.settings" || pkg == "com.samsung.android.settings") &&
+                (joined.contains("set time automatically") ||
+                    joined.contains("use network-provided time") ||
+                    joined.contains("automatic date & time") ||
+                    joined.contains("set date") ||
+                    joined.contains("set time") ||
+                    joined.contains("select time zone"))
 
-            if ((mentionsTimeLock && sensitiveSettingsScreen) || dateTimeTamperScreen) {
+            if (shouldBlockUninstallOrAppInfo || dateTimeTamperScreen) {
                 lastSettingsGuardMs = nowMs
                 performGlobalAction(GLOBAL_ACTION_BACK)
-                performGlobalAction(GLOBAL_ACTION_HOME)
+                shortVideoHandler.postDelayed({
+                    performGlobalAction(GLOBAL_ACTION_HOME)
+                }, 70L)
+
+                val guardReason = if (prefsStore.isStrictModeLocked(nowMs)) {
+                    "App Info, App Manager, Uninstall, Settings, and Date/Time are locked while Strict Mode is active."
+                } else if (dateTimeTamperScreen && !uninstallGuarded) {
+                    "Date & Time changes are protected because focus limits are locked until Sunday before 4:00 AM."
+                } else {
+                    "A limit is completed — TimeLock cannot be uninstalled or modified from Settings, App Info, or App Manager until Sunday before 4:00 AM."
+                }
+
                 overlayManager.show(
                     OverlayManager.OverlayRequest(
                         mode = OverlayManager.Mode.HARD_LOCK,
                         packageName = pkg,
                         appName = "System Settings",
-                        title = "Strict Mode Anti-Bypass Guard",
-                        subtitle = "App Info, Uninstall, Accessibility, Device Admin, and Date/Time settings are protected while Strict Mode is locked.",
+                        title = "TimeLock Anti-Uninstall Guard",
+                        subtitle = guardReason,
                         badgeText = "STRICT LOCK",
                         allowEmergencyBreak = false,
                         navigateHomeOnClose = true
@@ -828,7 +883,7 @@ class SmartAccessibilityService : AccessibilityService() {
 
         private const val BACK_ACTION_DEBOUNCE_MS = 650L
         private const val CONTENT_BLOCK_COOLDOWN_MS = 1800L
-        private const val SETTINGS_GUARD_COOLDOWN_MS = 1000L
+        private const val SETTINGS_GUARD_COOLDOWN_MS = 450L
 
         private val BROWSER_URL_IDS = mapOf(
             "com.android.chrome" to listOf("com.android.chrome:id/url_bar"),
@@ -857,21 +912,32 @@ class SmartAccessibilityService : AccessibilityService() {
         private val SETTINGS_AND_INSTALLER_PACKAGES = setOf(
             "com.android.settings",
             "com.samsung.android.settings",
+            "com.coloros.settings",
+            "com.oplus.settings",
+            "com.vivo.settings",
             "com.google.android.packageinstaller",
             "com.android.packageinstaller",
             "com.samsung.android.packageinstaller",
             "com.miui.packageinstaller",
+            "com.miui.global.packageinstaller",
+            "com.oplus.packageinstaller",
             "com.miui.securitycenter",
+            "com.miui.appmanager",
+            "com.miui.cleanmaster",
+            "com.samsung.android.lool",
             "com.coloros.safecenter",
             "com.oplus.safecenter",
             "com.oplus.appdetail",
             "com.coloros.appmanager",
             "com.iqoo.secure",
             "com.vivo.permissionmanager",
+            "com.huawei.systemmanager",
+            "com.android.vending",
             "com.miui.home",
             "com.sec.android.app.launcher",
             "com.google.android.apps.nexuslauncher",
-            "com.oppo.launcher"
+            "com.oppo.launcher",
+            "com.oneplus.launcher"
         )
     }
 }

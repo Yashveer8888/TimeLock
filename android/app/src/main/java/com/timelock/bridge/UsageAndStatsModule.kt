@@ -376,6 +376,14 @@ class UsageAndStatsModule(
                         putInt("reelsUsedSeconds", reelsSec)
                         putInt("shortsUsedSeconds", shortsSec)
                         putInt("spotlightUsedSeconds", spotlightSec)
+                        putBoolean("sundayEditWindowOpen", prefsStore.isSundayUpdateWindowOpen(nowMs))
+                        putBoolean("uninstallGuardArmed", prefsStore.isUninstallGuardActive(nowMs))
+                        putBoolean("bedtimeConfigured", prefsStore.isBedtimeConfigured())
+                        putBoolean("bedtimeTimesConfigured", prefsStore.isBedtimeTimesConfigured())
+                        putBoolean("reelsConfigured", prefsStore.isShortCategoryConfigured("reels"))
+                        putBoolean("shortsConfigured", prefsStore.isShortCategoryConfigured("shorts"))
+                        putBoolean("spotlightConfigured", prefsStore.isShortCategoryConfigured("spotlight"))
+                        putBoolean("goalConfigured", prefsStore.isDailyGoalConfigured())
                     }
                 )
             } catch (t: Throwable) {

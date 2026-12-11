@@ -18,6 +18,7 @@ import { COLORS, RADII, SPACING } from '../theme/colors';
 import {
   formatCountdownClock,
   formatMinutesCompact,
+  formatNextSundayUnlockCountdown,
   generateRandomChallengePhrase,
 } from '../utils/formatters';
 
@@ -354,12 +355,37 @@ export const StrictModeScreen: React.FC = React.memo(() => {
         <View style={styles.guardRow}>
           <View style={styles.flexOne}>
             <Text style={styles.guardTitle}>
-              Settings & Force-Stop Guard (Accessibility)
+              Weekly Edit & Anti-Uninstall Window
+            </Text>
+            <Text style={styles.guardDesc}>
+              {nativeSnapshot.uninstallGuardArmed
+                ? 'Uninstall Guard ARMED (limit reached or locked). '
+                : ''}
+              {formatNextSundayUnlockCountdown()}
+            </Text>
+          </View>
+          <Text
+            style={[
+              styles.statusText,
+              {
+                color: nativeSnapshot.sundayEditWindowOpen
+                  ? COLORS.primary
+                  : COLORS.warning,
+              },
+            ]}>
+            {nativeSnapshot.sundayEditWindowOpen ? 'SUNDAY OPEN' : 'LOCKED'}
+          </Text>
+        </View>
+
+        <View style={styles.guardRow}>
+          <View style={styles.flexOne}>
+            <Text style={styles.guardTitle}>
+              Settings, App Info & App Manager Guard (Accessibility)
             </Text>
             <Text style={styles.guardDesc}>
               {permissions.accessibility
-                ? 'Active — auto-closes TimeLock App Info, Accessibility & Date/Time screens.'
-                : 'Enable Accessibility Service to protect Android Settings.'}
+                ? 'Active — blocks uninstallation from Settings, App Info, App Manager & Launchers until Sunday < 4:00 AM whenever a limit completes or Strict Mode is ON.'
+                : 'Enable Accessibility Service to block uninstallation across Settings, App Info & App Manager.'}
             </Text>
           </View>
           <PrimaryButton

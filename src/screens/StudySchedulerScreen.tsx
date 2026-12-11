@@ -25,8 +25,11 @@ import {
   DAY_LABELS,
   formatClockHHMM24,
   formatDaysOfWeek,
+  formatNextSundayUnlockCountdown,
   formatTime24to12,
+  isBedtimeWindowActiveNow,
   isScheduleActiveNow,
+  isSundayPre4AmWindow,
   parseClockHHMM24,
 } from '../utils/formatters';
 
@@ -136,12 +139,49 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
     (nativeSnapshot.activeContextProfileId !== '' &&
       nativeSnapshot.activeContextProfileId === sched.id);
 
+  const sundayWindowOpen =
+    nativeSnapshot.sundayEditWindowOpen ??
+    (isSundayPre4AmWindow(nowMs) && !nativeSnapshot.timeTamperActive);
+  const sundayCountdownLabel = formatNextSundayUnlockCountdown(nowMs);
+  const bedtimeActiveNow = isBedtimeWindowActiveNow(rules.bedtime, nowMs);
+  const bedtimeToggleLocked =
+    (bedtimeActiveNow && !sundayWindowOpen) ||
+    (!sundayWindowOpen &&
+      (nativeSnapshot.bedtimeConfigured ?? rules.bedtime.enabled));
+  const bedtimeTimesLocked =
+    (bedtimeActiveNow && !sundayWindowOpen) ||
+    (!sundayWindowOpen &&
+      (nativeSnapshot.bedtimeTimesConfigured ?? rules.bedtime.enabled));
+
+  const isShortCategorySundayLocked = (
+    key: 'blockReels' | 'blockShorts' | 'blockSpotlight',
+    currentlyEnabled: boolean,
+  ) => {
+    if (sundayWindowOpen) {
+      return false;
+    }
+    if (key === 'blockReels') {
+      return nativeSnapshot.reelsConfigured ?? currentlyEnabled;
+    }
+    if (key === 'blockShorts') {
+      return nativeSnapshot.shortsConfigured ?? currentlyEnabled;
+    }
+    return nativeSnapshot.spotlightConfigured ?? currentlyEnabled;
+  };
+
   const toggleScheduleEnabled = async (id: string, enabled: boolean) => {
     const target = rules.schedules.find(s => s.id === id);
     if (target && !enabled && isScheduleLockedNow(target)) {
       Alert.alert(
         'Schedule Currently Active',
         `"${target.name}" is running right now and cannot be disabled until its scheduled end time.`,
+      );
+      return;
+    }
+    if (target && !sundayWindowOpen) {
+      Alert.alert(
+        'Sunday < 4 AM Update Lock',
+        `Saved schedules can only be toggled or edited on Sunday morning before 4:00 AM. ${sundayCountdownLabel}`,
       );
       return;
     }
@@ -161,6 +201,13 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
       Alert.alert(
         'Schedule Currently Active',
         `"${target.name}" is running right now and cannot relax Block All Non-Essential mode until it ends.`,
+      );
+      return;
+    }
+    if (target && !sundayWindowOpen) {
+      Alert.alert(
+        'Sunday < 4 AM Update Lock',
+        `Saved schedules can only be modified on Sunday morning before 4:00 AM. ${sundayCountdownLabel}`,
       );
       return;
     }
@@ -186,13 +233,55 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
       );
       return;
     }
+    if (target && !sundayWindowOpen) {
+      Alert.alert(
+        'Sunday < 4 AM Update Lock',
+        `Saved schedules can only be removed on Sunday morning before 4:00 AM. ${sundayCountdownLabel}`,
+      );
+      return;
+    }
     await updateRules(prev => ({
       ...prev,
       schedules: prev.schedules.filter(s => s.id !== id),
     }));
   };
 
+  const toggleBedtimeEnabled = async (enabled: boolean) => {
+    if (bedtimeActiveNow && !sundayWindowOpen) {
+      Alert.alert(
+        'Sleep & Morning Guard Active Now',
+        'Sleep & Morning Guard is running right now and cannot be turned off or changed until wake-up and Sunday before 4:00 AM.',
+      );
+      return;
+    }
+    if (bedtimeToggleLocked) {
+      Alert.alert(
+        'Sunday < 4 AM Update Lock',
+        `Sleep & Morning Guard can only be turned on/off or updated on Sunday morning before 4:00 AM. ${sundayCountdownLabel}`,
+      );
+      return;
+    }
+    await updateRules(prev => ({
+      ...prev,
+      bedtime: { ...prev.bedtime, enabled },
+    }));
+  };
+
   const saveBedtimeSchedule = async () => {
+    if (bedtimeActiveNow && !sundayWindowOpen) {
+      Alert.alert(
+        'Sleep & Morning Guard Active Now',
+        'Sleep & Morning Guard is active right now — times cannot be changed while running.',
+      );
+      return;
+    }
+    if (bedtimeTimesLocked) {
+      Alert.alert(
+        'Sunday < 4 AM Update Lock',
+        `Sleep & Morning Guard times are locked once set. You can update them only on Sunday morning before 4:00 AM. ${sundayCountdownLabel}`,
+      );
+      return;
+    }
     const sleep = parseClockHHMM24(sleepTimeInput);
     const wake = parseClockHHMM24(wakeTimeInput);
     if (!sleep || !wake) {
@@ -233,6 +322,7 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
 
   const toggleShortVideoFlag = async (
     key: 'blockReels' | 'blockShorts' | 'blockSpotlight',
+    currentlyEnabled: boolean,
     limitMins: number,
     usedSeconds: number,
     label: string,
@@ -242,6 +332,13 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
       Alert.alert(
         'Daily Watch Quota Complete',
         `${label} watch time (${limitMins}m) is finished today and locked until tomorrow.`,
+      );
+      return;
+    }
+    if (isShortCategorySundayLocked(key, currentlyEnabled)) {
+      Alert.alert(
+        'Sunday < 4 AM Update Lock',
+        `${label} rules can only be modified on Sunday morning before 4:00 AM. ${sundayCountdownLabel}`,
       );
       return;
     }
@@ -255,6 +352,7 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
   };
 
   const updateShortVideoLimit = async (
+    key: 'blockReels' | 'blockShorts' | 'blockSpotlight',
     limitKey: 'reelsLimitMinutes' | 'shortsLimitMinutes' | 'spotlightLimitMinutes',
     enabled: boolean,
     currentLimitMins: number,
@@ -270,6 +368,13 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
       Alert.alert(
         'Daily Watch Quota Complete',
         `${label} watch limit (${currentLimitMins}m) is already used up today — cannot increase until tomorrow.`,
+      );
+      return;
+    }
+    if (isShortCategorySundayLocked(key, enabled)) {
+      Alert.alert(
+        'Sunday < 4 AM Update Lock',
+        `${label} watch limit is locked. Saved quotas can only be updated on Sunday morning before 4:00 AM. ${sundayCountdownLabel}`,
       );
       return;
     }
@@ -409,6 +514,19 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
       style={styles.container}
       contentContainerStyle={styles.content}
       keyboardShouldPersistTaps="handled">
+      {/* Weekly Sunday < 4 AM Rule Update Window */}
+      <GlassCard variant={sundayWindowOpen ? 'primary' : 'default'}>
+        <Text style={styles.kicker}>WEEKLY RULE UPDATE WINDOW</Text>
+        <Text style={styles.cardTitle}>
+          {sundayWindowOpen
+            ? 'Sunday Update Window Open (< 4:00 AM)'
+            : 'Saved Rules Locked Until Sunday < 4 AM'}
+        </Text>
+        <Text style={styles.mutedText}>
+          {sundayCountdownLabel}. You can always add new schedules; saved schedules, Sleep & Morning Guard, and Short-Video limits can only be edited or turned off on Sunday morning before 4:00 AM.
+        </Text>
+      </GlassCard>
+
       {/* Study & Work Schedules */}
       <GlassCard>
         <View style={styles.rowBetween}>
@@ -495,9 +613,15 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
                       <Pressable onPress={() => deleteSchedule(sched.id)}>
                         <Text
                           style={
-                            activeNow ? styles.lockedLink : styles.removeLink
+                            activeNow || !sundayWindowOpen
+                              ? styles.lockedLink
+                              : styles.removeLink
                           }>
-                          {activeNow ? 'Locked' : 'Delete'}
+                          {activeNow
+                            ? 'Locked'
+                            : !sundayWindowOpen
+                            ? 'Sun < 4 AM'
+                            : 'Delete'}
                         </Text>
                       </Pressable>
                     </View>
@@ -510,11 +634,16 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
       </GlassCard>
 
       {/* Bedtime & Morning Wind-Down */}
-      <GlassCard>
+      <GlassCard variant={bedtimeActiveNow ? 'primary' : 'default'}>
         <View style={styles.rowBetween}>
           <View style={styles.flexOne}>
             <Text style={styles.kicker}>SLEEP & MORNING GUARD</Text>
-            <Text style={styles.cardTitle}>Bedtime & Wind-Down</Text>
+            <View style={styles.titleRowInline}>
+              <Text style={styles.cardTitle}>Bedtime & Wind-Down</Text>
+              {bedtimeActiveNow && (
+                <Text style={styles.activeNowBadge}>ACTIVE NOW • LOCKED</Text>
+              )}
+            </View>
             <Text style={styles.mutedText}>
               Blocks all non-essential apps (keeps whitelisted apps allowed){' '}
               {rules.bedtime.windDownMinutesBeforeSleep}m before{' '}
@@ -529,16 +658,18 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
               )}
               .
             </Text>
+            {(bedtimeActiveNow || bedtimeToggleLocked || bedtimeTimesLocked) && (
+              <Text style={styles.shortQuotaLockedText}>
+                {bedtimeActiveNow
+                  ? 'Active right now — times and ON/OFF are locked during sleep hours and until Sunday < 4 AM.'
+                  : `Saved Sleep & Morning Guard locked • Edits & ON/OFF open only on Sunday < 4 AM (${sundayCountdownLabel}).`}
+              </Text>
+            )}
           </View>
           <View style={styles.itemControls}>
             <Switch
               value={rules.bedtime.enabled}
-              onValueChange={enabled => {
-                updateRules(prev => ({
-                  ...prev,
-                  bedtime: { ...prev.bedtime, enabled },
-                }));
-              }}
+              onValueChange={toggleBedtimeEnabled}
               trackColor={{ false: COLORS.border, true: COLORS.primaryMuted }}
               thumbColor={
                 rules.bedtime.enabled ? COLORS.primary : COLORS.textSecondary
@@ -567,7 +698,11 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
                 setBedtimeEditorOpen(prev => !prev);
               }}>
               <Text style={styles.editTimeLink}>
-                {bedtimeEditorOpen ? 'Close' : 'Set Times'}
+                {bedtimeEditorOpen
+                  ? 'Close'
+                  : bedtimeTimesLocked
+                  ? 'View Times 🔒'
+                  : 'Set Times'}
               </Text>
             </Pressable>
           </View>
@@ -575,6 +710,13 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
 
         {bedtimeEditorOpen && (
           <View style={styles.bedtimeEditorBox}>
+            {bedtimeTimesLocked && (
+              <Text style={styles.shortQuotaLockedText}>
+                {bedtimeActiveNow
+                  ? 'Sleep & Morning Guard is running right now — settings are read-only.'
+                  : 'Saved Bedtime & Wind-Down times can only be updated on Sunday before 4:00 AM.'}
+              </Text>
+            )}
             <View style={styles.inlineInputRow}>
               <View style={styles.flexOne}>
                 <Text style={styles.subLabelTight}>Sleep Time (24h HH:MM)</Text>
@@ -628,8 +770,15 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
               </View>
             </View>
             <PrimaryButton
-              label="Save Bedtime & Wind-Down Times"
+              label={
+                bedtimeActiveNow && !sundayWindowOpen
+                  ? 'Locked While Active'
+                  : bedtimeTimesLocked
+                  ? 'Locked Until Sunday < 4 AM'
+                  : 'Save Bedtime & Wind-Down Times'
+              }
               compact
+              variant={bedtimeTimesLocked ? 'secondary' : 'primary'}
               onPress={saveBedtimeSchedule}
             />
           </View>
@@ -679,6 +828,10 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
               item.limitMins,
               item.usedSeconds,
             );
+            const sundayLocked = isShortCategorySundayLocked(
+              item.key,
+              item.enabled,
+            );
             const usedMin = Math.floor(item.usedSeconds / 60);
             const usedRemSec = item.usedSeconds % 60;
             return (
@@ -688,17 +841,23 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
                     <Text style={styles.toggleLabel}>{item.label}</Text>
                     <Text
                       style={
-                        quotaLocked
+                        quotaLocked || sundayLocked
                           ? styles.shortQuotaLockedText
                           : styles.shortQuotaHint
                       }>
                       {!item.enabled
-                        ? 'Filter off'
+                        ? sundayLocked
+                          ? 'Filter off • Updates locked until Sunday < 4 AM'
+                          : 'Filter off'
                         : item.limitMins <= 0
-                        ? 'Instant Block (0 min watch allowed)'
+                        ? `Instant Block (0 min watch allowed)${
+                            sundayLocked ? ' • Edits Sun < 4 AM' : ''
+                          }`
                         : quotaLocked
-                        ? `Watch limit ${item.limitMins}m reached today • LOCKED UNTIL TOMORROW`
-                        : `Daily limit ${item.limitMins}m • Watched today: ${usedMin}m ${usedRemSec}s`}
+                        ? `Watch limit ${item.limitMins}m reached today • LOCKED & ANTI-UNINSTALL ARMED`
+                        : `Daily limit ${item.limitMins}m • Watched today: ${usedMin}m ${usedRemSec}s${
+                            sundayLocked ? ' • Edits Sun < 4 AM' : ''
+                          }`}
                     </Text>
                   </View>
                   <Switch
@@ -706,6 +865,7 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
                     onValueChange={v =>
                       toggleShortVideoFlag(
                         item.key,
+                        item.enabled,
                         item.limitMins,
                         item.usedSeconds,
                         item.label,
@@ -731,6 +891,7 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
                           onPress={() => {
                             item.setCustomText(String(mins));
                             updateShortVideoLimit(
+                              item.key,
                               item.limitKey,
                               item.enabled,
                               item.limitMins,
@@ -764,12 +925,19 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
                         style={[styles.input, styles.shortLimitInput]}
                       />
                       <PrimaryButton
-                        label="Set Watch Limit"
+                        label={
+                          quotaLocked || sundayLocked
+                            ? 'Locked (Sun < 4 AM)'
+                            : 'Set Watch Limit'
+                        }
                         compact
-                        variant={quotaLocked ? 'secondary' : 'primary'}
+                        variant={
+                          quotaLocked || sundayLocked ? 'secondary' : 'primary'
+                        }
                         onPress={() => {
                           const typed = parseInt(item.customText, 10);
                           updateShortVideoLimit(
+                            item.key,
                             item.limitKey,
                             item.enabled,
                             item.limitMins,
