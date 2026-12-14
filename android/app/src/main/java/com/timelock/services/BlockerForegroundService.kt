@@ -474,16 +474,16 @@ class BlockerForegroundService : Service() {
             )
         }
 
-        // 5. Bedtime & Morning Wind-Down (blocks all non-essential apps; keeps whitelisted apps allowed)
+        // 5. Sleep & Morning Guard (blocks every app except your Whitelisted apps)
         if (isBedtimeWindowActive(bedtimeRule, nowMs)) {
             if (!whitelistedPackages.contains(pkg)) {
                 return OverlayManager.OverlayRequest(
                     mode = OverlayManager.Mode.HARD_LOCK,
                     packageName = pkg,
                     appName = appName,
-                    title = "Bedtime & Wind-Down Lock",
-                    subtitle = "$appName is locked during your sleep window. Only whitelisted essential apps are allowed.",
-                    badgeText = "FOCUS SCHEDULE",
+                    title = "Sleep & Morning Guard Active",
+                    subtitle = "$appName is locked right now. Only your Whitelisted apps can open during Sleep & Morning Guard.",
+                    badgeText = "SLEEP GUARD",
                     allowEmergencyBreak = true
                 )
             }

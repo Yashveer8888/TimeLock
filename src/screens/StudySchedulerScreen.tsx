@@ -36,6 +36,36 @@ import {
 const ALL_DAYS: DayOfWeek[] = [2, 3, 4, 5, 6, 7, 1];
 const SHORT_VIDEO_LIMIT_PRESETS = [0, 5, 10, 15, 30];
 
+type ShortFilterKey = 'blockReels' | 'blockShorts' | 'blockSpotlight';
+type ShortLimitKey =
+  | 'reelsLimitMinutes'
+  | 'shortsLimitMinutes'
+  | 'spotlightLimitMinutes';
+type ShortCommittedKey =
+  | 'reelsRuleCommitted'
+  | 'shortsRuleCommitted'
+  | 'spotlightRuleCommitted';
+
+interface PendingShortConfirm {
+  kind: 'limit' | 'flag';
+  key: ShortFilterKey;
+  limitKey?: ShortLimitKey;
+  committedKey: ShortCommittedKey;
+  label: string;
+  minutes?: number;
+  enabled?: boolean;
+}
+
+function committedKeyForShort(key: ShortFilterKey): ShortCommittedKey {
+  if (key === 'blockReels') {
+    return 'reelsRuleCommitted';
+  }
+  if (key === 'blockShorts') {
+    return 'shortsRuleCommitted';
+  }
+  return 'spotlightRuleCommitted';
+}
+
 export const StudySchedulerScreen: React.FC = React.memo(() => {
   const { rules, installedApps, nativeSnapshot, updateRules } = useTimeLock();
 
@@ -84,6 +114,9 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
   const [newChannel, setNewChannel] = useState('');
   const [newDomain, setNewDomain] = useState('');
   const [newBlockedKeyword, setNewBlockedKeyword] = useState('');
+  const [shortLockConfirm, setShortLockConfirm] =
+    useState<PendingShortConfirm | null>(null);
+  const [bedtimeSetupModalOpen, setBedtimeSetupModalOpen] = useState(false);
 
   const [wifiSsidInput, setWifiSsidInput] = useState('');
   const [wifiLabelInput, setWifiLabelInput] = useState('Campus Wi-Fi');
@@ -153,20 +186,36 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
     (!sundayWindowOpen &&
       (nativeSnapshot.bedtimeTimesConfigured ?? rules.bedtime.enabled));
 
-  const isShortCategorySundayLocked = (
-    key: 'blockReels' | 'blockShorts' | 'blockSpotlight',
-    currentlyEnabled: boolean,
-  ) => {
+  const isShortCategoryConfigured = (key: ShortFilterKey) => {
+    if (key === 'blockReels') {
+      return Boolean(
+        nativeSnapshot.reelsConfigured ||
+          rules.contentFilter.reelsRuleCommitted ||
+          (rules.contentFilter.reelsLimitMinutes ?? 0) > 0 ||
+          !rules.contentFilter.blockReels,
+      );
+    }
+    if (key === 'blockShorts') {
+      return Boolean(
+        nativeSnapshot.shortsConfigured ||
+          rules.contentFilter.shortsRuleCommitted ||
+          (rules.contentFilter.shortsLimitMinutes ?? 0) > 0 ||
+          !rules.contentFilter.blockShorts,
+      );
+    }
+    return Boolean(
+      nativeSnapshot.spotlightConfigured ||
+        rules.contentFilter.spotlightRuleCommitted ||
+        (rules.contentFilter.spotlightLimitMinutes ?? 0) > 0 ||
+        !rules.contentFilter.blockSpotlight,
+    );
+  };
+
+  const isShortCategorySundayLocked = (key: ShortFilterKey) => {
     if (sundayWindowOpen) {
       return false;
     }
-    if (key === 'blockReels') {
-      return nativeSnapshot.reelsConfigured ?? currentlyEnabled;
-    }
-    if (key === 'blockShorts') {
-      return nativeSnapshot.shortsConfigured ?? currentlyEnabled;
-    }
-    return nativeSnapshot.spotlightConfigured ?? currentlyEnabled;
+    return isShortCategoryConfigured(key);
   };
 
   const toggleScheduleEnabled = async (id: string, enabled: boolean) => {
@@ -261,13 +310,25 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
       );
       return;
     }
+    if (enabled && !rules.bedtime.enabled && !sundayWindowOpen) {
+      setSleepTimeInput(
+        formatClockHHMM24(rules.bedtime.sleepHour, rules.bedtime.sleepMinute),
+      );
+      setWakeTimeInput(
+        formatClockHHMM24(rules.bedtime.wakeHour, rules.bedtime.wakeMinute),
+      );
+      setWindDownBeforeInput(String(rules.bedtime.windDownMinutesBeforeSleep));
+      setWindUpAfterInput(String(rules.bedtime.windUpMinutesAfterWake));
+      setBedtimeSetupModalOpen(true);
+      return;
+    }
     await updateRules(prev => ({
       ...prev,
       bedtime: { ...prev.bedtime, enabled },
     }));
   };
 
-  const saveBedtimeSchedule = async () => {
+  const saveBedtimeSchedule = async (enableGuard?: boolean) => {
     if (bedtimeActiveNow && !sundayWindowOpen) {
       Alert.alert(
         'Sleep & Morning Guard Active Now',
@@ -303,6 +364,7 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
       ...prev,
       bedtime: {
         ...prev.bedtime,
+        enabled: enableGuard ?? prev.bedtime.enabled,
         sleepHour: sleep.hour,
         sleepMinute: sleep.minute,
         wakeHour: wake.hour,
@@ -312,6 +374,7 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
       },
     }));
     setBedtimeEditorOpen(false);
+    setBedtimeSetupModalOpen(false);
   };
 
   const isShortQuotaCompletedToday = (
@@ -320,9 +383,38 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
     usedSeconds: number,
   ) => enabled && limitMins > 0 && usedSeconds >= limitMins * 60;
 
+  const commitShortVideoFlag = async (
+    key: ShortFilterKey,
+    committedKey: ShortCommittedKey,
+    val: boolean,
+  ) => {
+    await updateRules(prev => ({
+      ...prev,
+      contentFilter: {
+        ...prev.contentFilter,
+        [key]: val,
+        [committedKey]: true,
+      },
+    }));
+  };
+
+  const commitShortVideoLimit = async (
+    limitKey: ShortLimitKey,
+    committedKey: ShortCommittedKey,
+    mins: number,
+  ) => {
+    await updateRules(prev => ({
+      ...prev,
+      contentFilter: {
+        ...prev.contentFilter,
+        [limitKey]: mins,
+        [committedKey]: true,
+      },
+    }));
+  };
+
   const toggleShortVideoFlag = async (
-    key: 'blockReels' | 'blockShorts' | 'blockSpotlight',
-    currentlyEnabled: boolean,
+    key: ShortFilterKey,
     limitMins: number,
     usedSeconds: number,
     label: string,
@@ -335,25 +427,30 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
       );
       return;
     }
-    if (isShortCategorySundayLocked(key, currentlyEnabled)) {
+    if (isShortCategorySundayLocked(key)) {
       Alert.alert(
         'Sunday < 4 AM Update Lock',
         `${label} rules can only be modified on Sunday morning before 4:00 AM. ${sundayCountdownLabel}`,
       );
       return;
     }
-    await updateRules(prev => ({
-      ...prev,
-      contentFilter: {
-        ...prev.contentFilter,
-        [key]: val,
-      },
-    }));
+    const committedKey = committedKeyForShort(key);
+    if (!isShortCategoryConfigured(key)) {
+      setShortLockConfirm({
+        kind: 'flag',
+        key,
+        committedKey,
+        label,
+        enabled: val,
+      });
+      return;
+    }
+    await commitShortVideoFlag(key, committedKey, val);
   };
 
   const updateShortVideoLimit = async (
-    key: 'blockReels' | 'blockShorts' | 'blockSpotlight',
-    limitKey: 'reelsLimitMinutes' | 'shortsLimitMinutes' | 'spotlightLimitMinutes',
+    key: ShortFilterKey,
+    limitKey: ShortLimitKey,
     enabled: boolean,
     currentLimitMins: number,
     usedSeconds: number,
@@ -371,26 +468,44 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
       );
       return;
     }
-    if (isShortCategorySundayLocked(key, enabled)) {
+    if (isShortCategorySundayLocked(key)) {
       Alert.alert(
         'Sunday < 4 AM Update Lock',
         `${label} watch limit is locked. Saved quotas can only be updated on Sunday morning before 4:00 AM. ${sundayCountdownLabel}`,
       );
       return;
     }
-    await updateRules(prev => ({
-      ...prev,
-      contentFilter: {
-        ...prev.contentFilter,
-        [limitKey]: cleanNext,
-      },
-    }));
+    const committedKey = committedKeyForShort(key);
+    if (!isShortCategoryConfigured(key)) {
+      setShortLockConfirm({
+        kind: 'limit',
+        key,
+        limitKey,
+        committedKey,
+        label,
+        minutes: cleanNext,
+      });
+      return;
+    }
+    await commitShortVideoLimit(limitKey, committedKey, cleanNext);
   };
 
   const updateContentFlag = async (
     key: 'youtubeStudyOnly' | 'browserBlockerEnabled',
     val: boolean,
   ) => {
+    if (
+      key === 'browserBlockerEnabled' &&
+      rules.contentFilter.browserBlockerEnabled &&
+      !val &&
+      !sundayWindowOpen
+    ) {
+      Alert.alert(
+        'Sunday < 4 AM Update Lock',
+        `Website Blocking can only be turned off on Sunday morning before 4:00 AM. ${sundayCountdownLabel}`,
+      );
+      return;
+    }
     await updateRules(prev => ({
       ...prev,
       contentFilter: {
@@ -409,7 +524,13 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
     value: string,
     clearFn: () => void,
   ) => {
-    const clean = value.trim().toLowerCase();
+    let clean = value.trim().toLowerCase();
+    if (field === 'blockedDomains') {
+      clean = clean
+        .replace(/^https?:\/\//, '')
+        .replace(/^www\./, '')
+        .replace(/\/+$/, '');
+    }
     if (!clean) {
       return;
     }
@@ -437,6 +558,16 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
       | 'blockedKeywords',
     token: string,
   ) => {
+    if (
+      (field === 'blockedDomains' || field === 'blockedKeywords') &&
+      !sundayWindowOpen
+    ) {
+      Alert.alert(
+        'Sunday < 4 AM Update Lock',
+        `You can add blocked websites or URL keywords anytime, but removing them is permitted only on Sunday morning before 4:00 AM. ${sundayCountdownLabel}`,
+      );
+      return;
+    }
     await updateRules(prev => ({
       ...prev,
       contentFilter: {
@@ -645,7 +776,7 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
               )}
             </View>
             <Text style={styles.mutedText}>
-              Blocks all non-essential apps (keeps whitelisted apps allowed){' '}
+              Allows ONLY your Whitelisted apps from{' '}
               {rules.bedtime.windDownMinutesBeforeSleep}m before{' '}
               {formatTime24to12(
                 rules.bedtime.sleepHour,
@@ -779,7 +910,7 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
               }
               compact
               variant={bedtimeTimesLocked ? 'secondary' : 'primary'}
-              onPress={saveBedtimeSchedule}
+              onPress={() => saveBedtimeSchedule()}
             />
           </View>
         )}
@@ -828,10 +959,7 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
               item.limitMins,
               item.usedSeconds,
             );
-            const sundayLocked = isShortCategorySundayLocked(
-              item.key,
-              item.enabled,
-            );
+            const sundayLocked = isShortCategorySundayLocked(item.key);
             const usedMin = Math.floor(item.usedSeconds / 60);
             const usedRemSec = item.usedSeconds % 60;
             return (
@@ -865,7 +993,6 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
                     onValueChange={v =>
                       toggleShortVideoFlag(
                         item.key,
-                        item.enabled,
                         item.limitMins,
                         item.usedSeconds,
                         item.label,
@@ -1072,6 +1199,9 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
 
         {/* Blocked Websites / Domains */}
         <Text style={styles.subLabel}>Blocked Websites & Domains</Text>
+        <Text style={styles.shortQuotaHint}>
+          Add websites anytime • Remove only on Sunday before 4:00 AM.
+        </Text>
         <View style={styles.inlineInputRow}>
           <TextInput
             value={newDomain}
@@ -1097,13 +1227,18 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
               key={dom}
               onPress={() => removeFilterToken('blockedDomains', dom)}
               style={[styles.tagChip, styles.dangerTagChip]}>
-              <Text style={styles.dangerTagText}>{dom} ✕</Text>
+              <Text style={styles.dangerTagText}>
+                {dom} {sundayWindowOpen ? '✕' : '🔒'}
+              </Text>
             </Pressable>
           ))}
         </View>
 
         {/* Blocked URL Keywords */}
         <Text style={styles.subLabel}>Blocked URL Keywords</Text>
+        <Text style={styles.shortQuotaHint}>
+          Add URL keywords anytime • Remove only on Sunday before 4:00 AM.
+        </Text>
         <View style={styles.inlineInputRow}>
           <TextInput
             value={newBlockedKeyword}
@@ -1129,7 +1264,9 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
               key={kw}
               onPress={() => removeFilterToken('blockedKeywords', kw)}
               style={[styles.tagChip, styles.dangerTagChip]}>
-              <Text style={styles.dangerTagText}>{kw} ✕</Text>
+              <Text style={styles.dangerTagText}>
+                {kw} {sundayWindowOpen ? '✕' : '🔒'}
+              </Text>
             </Pressable>
           ))}
         </View>
@@ -1365,6 +1502,167 @@ export const StudySchedulerScreen: React.FC = React.memo(() => {
                 label="Save Schedule"
                 compact
                 onPress={createSchedule}
+                style={styles.flexOne}
+              />
+            </View>
+          </GlassCard>
+        </View>
+      </Modal>
+
+      {/* First-Time Short-Form Quota Sunday < 4 AM Warning Screen */}
+      <Modal
+        visible={shortLockConfirm != null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShortLockConfirm(null)}>
+        <View style={styles.modalBackdrop}>
+          <GlassCard variant="elevated" style={styles.noticeModalCard}>
+            <Text style={styles.noticeLockBadge}>🔒 WEEKLY RULE LOCK NOTICE</Text>
+            <Text style={styles.modalTitle}>
+              Time Change Allowed Only Sunday Before 4:00 AM
+            </Text>
+            {shortLockConfirm && (
+              <>
+                <View style={styles.noticeHighlightBox}>
+                  <Text style={styles.itemTitle}>{shortLockConfirm.label}</Text>
+                  <Text style={styles.itemTime}>
+                    {shortLockConfirm.kind === 'limit'
+                      ? shortLockConfirm.minutes === 0
+                        ? 'Instant Block (0 min allowed)'
+                        : `Daily Watch Limit: ${shortLockConfirm.minutes} minutes`
+                      : `Turn Filter ${shortLockConfirm.enabled ? 'ON' : 'OFF'}`}
+                  </Text>
+                </View>
+                <Text style={styles.noticeBodyText}>
+                  Once saved, you can change or turn off this Reels/Shorts/Spotlight limit ONLY on Sunday morning before 4:00 AM (00:00–03:59 AM).
+                </Text>
+                <Text style={styles.mutedText}>
+                  If your daily watch limit finishes today, Anti-Uninstall Guard locks removal until Sunday before 4:00 AM. ({sundayCountdownLabel})
+                </Text>
+                <View style={styles.inlineInputRow}>
+                  <PrimaryButton
+                    label="Cancel"
+                    compact
+                    variant="secondary"
+                    onPress={() => setShortLockConfirm(null)}
+                    style={styles.flexOne}
+                  />
+                  <PrimaryButton
+                    label="Confirm & Lock Rule"
+                    compact
+                    onPress={async () => {
+                      const pending = shortLockConfirm;
+                      setShortLockConfirm(null);
+                      if (
+                        pending.kind === 'limit' &&
+                        pending.limitKey &&
+                        pending.minutes !== undefined
+                      ) {
+                        await commitShortVideoLimit(
+                          pending.limitKey,
+                          pending.committedKey,
+                          pending.minutes,
+                        );
+                      } else if (
+                        pending.kind === 'flag' &&
+                        pending.enabled !== undefined
+                      ) {
+                        await commitShortVideoFlag(
+                          pending.key,
+                          pending.committedKey,
+                          pending.enabled,
+                        );
+                      }
+                    }}
+                    style={styles.flexOne}
+                  />
+                </View>
+              </>
+            )}
+          </GlassCard>
+        </View>
+      </Modal>
+
+      {/* Sleep & Morning Guard First-Time Setup & Sunday Lock Modal */}
+      <Modal
+        visible={bedtimeSetupModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setBedtimeSetupModalOpen(false)}>
+        <View style={styles.modalBackdrop}>
+          <GlassCard variant="elevated" style={styles.noticeModalCard}>
+            <Text style={styles.noticeLockBadge}>🌙 SLEEP & MORNING GUARD</Text>
+            <Text style={styles.modalTitle}>
+              Enable Whitelist-Only Sleep Guard
+            </Text>
+            <Text style={styles.noticeBodyText}>
+              While Sleep & Morning Guard is active, ONLY your Whitelisted apps can open. Once turned ON, turning it OFF or changing sleep times is allowed ONLY on Sunday before 4:00 AM.
+            </Text>
+            <View style={styles.inlineInputRow}>
+              <View style={styles.flexOne}>
+                <Text style={styles.subLabelTight}>Sleep Time (24h HH:MM)</Text>
+                <TextInput
+                  value={sleepTimeInput}
+                  onChangeText={setSleepTimeInput}
+                  placeholder="23:00"
+                  placeholderTextColor={COLORS.textMuted}
+                  keyboardType="numbers-and-punctuation"
+                  maxLength={5}
+                  style={styles.input}
+                />
+              </View>
+              <View style={styles.flexOne}>
+                <Text style={styles.subLabelTight}>Lock Before Sleep (min)</Text>
+                <TextInput
+                  value={windDownBeforeInput}
+                  onChangeText={setWindDownBeforeInput}
+                  placeholder="60"
+                  placeholderTextColor={COLORS.textMuted}
+                  keyboardType="number-pad"
+                  maxLength={3}
+                  style={styles.input}
+                />
+              </View>
+            </View>
+            <View style={styles.inlineInputRow}>
+              <View style={styles.flexOne}>
+                <Text style={styles.subLabelTight}>Wake Time (24h HH:MM)</Text>
+                <TextInput
+                  value={wakeTimeInput}
+                  onChangeText={setWakeTimeInput}
+                  placeholder="07:00"
+                  placeholderTextColor={COLORS.textMuted}
+                  keyboardType="numbers-and-punctuation"
+                  maxLength={5}
+                  style={styles.input}
+                />
+              </View>
+              <View style={styles.flexOne}>
+                <Text style={styles.subLabelTight}>Morning Wind-Up (min)</Text>
+                <TextInput
+                  value={windUpAfterInput}
+                  onChangeText={setWindUpAfterInput}
+                  placeholder="30"
+                  placeholderTextColor={COLORS.textMuted}
+                  keyboardType="number-pad"
+                  maxLength={3}
+                  style={styles.input}
+                />
+              </View>
+            </View>
+            <Text style={styles.shortQuotaHint}>{sundayCountdownLabel}</Text>
+            <View style={styles.inlineInputRow}>
+              <PrimaryButton
+                label="Cancel"
+                compact
+                variant="secondary"
+                onPress={() => setBedtimeSetupModalOpen(false)}
+                style={styles.flexOne}
+              />
+              <PrimaryButton
+                label="Enable & Lock Guard"
+                compact
+                onPress={() => saveBedtimeSchedule(true)}
                 style={styles.flexOne}
               />
             </View>
@@ -1653,5 +1951,34 @@ const styles = StyleSheet.create({
     width: 78,
     textAlign: 'center',
     fontWeight: '700',
+  },
+  noticeModalCard: {
+    gap: SPACING.md,
+    borderWidth: 1,
+    borderColor: COLORS.danger,
+  },
+  noticeLockBadge: {
+    alignSelf: 'flex-start',
+    color: COLORS.danger,
+    backgroundColor: COLORS.dangerMuted,
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.8,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: RADII.pill,
+    overflow: 'hidden',
+  },
+  noticeHighlightBox: {
+    backgroundColor: COLORS.surfaceElevated,
+    borderRadius: RADII.md,
+    padding: SPACING.md,
+    gap: 2,
+  },
+  noticeBodyText: {
+    color: COLORS.textPrimary,
+    fontSize: 14,
+    lineHeight: 20,
+    fontWeight: '600',
   },
 });

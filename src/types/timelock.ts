@@ -121,6 +121,9 @@ export interface ContentFilterConfig {
   reelsLimitMinutes?: number;
   shortsLimitMinutes?: number;
   spotlightLimitMinutes?: number;
+  reelsRuleCommitted?: boolean;
+  shortsRuleCommitted?: boolean;
+  spotlightRuleCommitted?: boolean;
   youtubeStudyOnly: boolean;
   studyKeywords: string[];
   whitelistedChannels: string[];

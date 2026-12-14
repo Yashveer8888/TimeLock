@@ -29,6 +29,40 @@ import {
 const CAP_PRESETS = [15, 30, 45, 60, 90, 120];
 const GROUP_CAP_PRESETS = [15, 30, 45, 60, 90, 120];
 
+function getProgressBucketStyle(pct: number) {
+  if (pct <= 0) {
+    return styles.pct0;
+  }
+  if (pct <= 10) {
+    return styles.pct10;
+  }
+  if (pct <= 20) {
+    return styles.pct20;
+  }
+  if (pct <= 30) {
+    return styles.pct30;
+  }
+  if (pct <= 40) {
+    return styles.pct40;
+  }
+  if (pct <= 50) {
+    return styles.pct50;
+  }
+  if (pct <= 60) {
+    return styles.pct60;
+  }
+  if (pct <= 70) {
+    return styles.pct70;
+  }
+  if (pct <= 80) {
+    return styles.pct80;
+  }
+  if (pct <= 90) {
+    return styles.pct90;
+  }
+  return styles.pct100;
+}
+
 const AppListSeparator = () => <View style={styles.listSeparator} />;
 
 interface AppLimitRowProps {
@@ -36,6 +70,7 @@ interface AppLimitRowProps {
   rule: AppLimitRule | undefined;
   usedMs: number;
   isWhitelisted: boolean;
+  canAddWhitelist: boolean;
   isQuotaLockedToday: boolean;
   onToggleWhitelist: (pkg: string) => void;
   onPressLimit: (app: InstalledApp) => void;
@@ -46,6 +81,7 @@ const AppLimitRow: React.FC<AppLimitRowProps> = React.memo(({
   rule,
   usedMs,
   isWhitelisted,
+  canAddWhitelist,
   isQuotaLockedToday,
   onToggleWhitelist,
   onPressLimit,
@@ -71,13 +107,15 @@ const AppLimitRow: React.FC<AppLimitRowProps> = React.memo(({
       style={[
         styles.miniBadge,
         isWhitelisted && styles.miniBadgeWhitelisted,
+        !isWhitelisted && !canAddWhitelist && styles.miniBadgeLocked,
       ]}>
       <Text
         style={[
           styles.miniBadgeText,
           isWhitelisted && styles.miniBadgeTextWhitelisted,
+          !isWhitelisted && !canAddWhitelist && styles.miniBadgeTextLocked,
         ]}>
-        {isWhitelisted ? 'Allowed' : '+Allow'}
+        {isWhitelisted ? 'Allowed' : canAddWhitelist ? '+Allow' : '+Allow 🔒'}
       </Text>
     </Pressable>
 
@@ -113,6 +151,10 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
   );
   const [editingApp, setEditingApp] = useState<InstalledApp | null>(null);
   const [limitInput, setLimitInput] = useState('30');
+  const [firstTimeLimitConfirm, setFirstTimeLimitConfirm] = useState<{
+    app: InstalledApp;
+    minutes: number;
+  } | null>(null);
 
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
@@ -126,9 +168,9 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
     (isSundayPre4AmWindow() && !nativeSnapshot.timeTamperActive);
   const sundayCountdownLabel = formatNextSundayUnlockCountdown();
 
-  const appNameMap = useMemo(() => {
-    const map = new Map<string, string>();
-    installedApps.forEach(a => map.set(a.packageName, a.appName));
+  const appMap = useMemo(() => {
+    const map = new Map<string, InstalledApp>();
+    installedApps.forEach(a => map.set(a.packageName, a));
     return map;
   }, [installedApps]);
 
@@ -216,6 +258,28 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
     : false;
   const isEditingAppSundayLocked = Boolean(editingAppRule && !sundayWindowOpen);
 
+  const commitSaveAppLimit = useCallback(
+    async (targetApp: InstalledApp, mins: number) => {
+      await updateRules(prev => {
+        const others = prev.appLimits.filter(
+          l => l.packageName !== targetApp.packageName,
+        );
+        const nextRule: AppLimitRule = {
+          packageName: targetApp.packageName,
+          appName: targetApp.appName,
+          dailyLimitMinutes: mins,
+          mindfulFrictionEnabled: false,
+          enabled: true,
+        };
+        return {
+          ...prev,
+          appLimits: [...others, nextRule],
+        };
+      });
+    },
+    [updateRules],
+  );
+
   const saveAppLimit = async () => {
     if (!editingApp) {
       return;
@@ -241,22 +305,12 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
       );
       return;
     }
-    await updateRules(prev => {
-      const others = prev.appLimits.filter(
-        l => l.packageName !== targetApp.packageName,
-      );
-      const nextRule: AppLimitRule = {
-        packageName: targetApp.packageName,
-        appName: targetApp.appName,
-        dailyLimitMinutes: mins,
-        mindfulFrictionEnabled: false,
-        enabled: true,
-      };
-      return {
-        ...prev,
-        appLimits: [...others, nextRule],
-      };
-    });
+    if (!existing) {
+      setEditingApp(null);
+      setFirstTimeLimitConfirm({ app: targetApp, minutes: mins });
+      return;
+    }
+    await commitSaveAppLimit(targetApp, mins);
     setEditingApp(null);
   };
 
@@ -308,6 +362,13 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
         );
         return;
       }
+      if (!whitelistSet.has(pkg) && !sundayWindowOpen) {
+        Alert.alert(
+          'Sunday < 4 AM Update Lock',
+          `Adding apps to your Whitelist is permitted only on Sunday morning before 4:00 AM. ${sundayCountdownLabel}`,
+        );
+        return;
+      }
       await updateRules(prev => {
         const exists = prev.whitelist.whitelistedPackages.includes(pkg);
         const nextPkgs = exists
@@ -322,7 +383,13 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
         };
       });
     },
-    [isAppQuotaLockedToday, updateRules],
+    [
+      isAppQuotaLockedToday,
+      sundayCountdownLabel,
+      sundayWindowOpen,
+      updateRules,
+      whitelistSet,
+    ],
   );
 
   const isGroupQuotaLockedToday = useCallback(
@@ -366,12 +433,9 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
     );
     setGroupMinutes('45');
     setGroupSearch('');
-    const suggested = installedApps
-      .filter(a => a.category === 'social' || a.category === 'video')
-      .map(a => a.packageName);
-    setGroupSelectedPkgs(suggested);
+    setGroupSelectedPkgs([]);
     setGroupModalOpen(true);
-  }, [installedApps, rules.appGroups.length]);
+  }, [rules.appGroups.length]);
 
   const openEditGroupModal = useCallback((group: AppGroupRule) => {
     setEditingGroupId(group.id);
@@ -496,6 +560,7 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
         rule={limitMap.get(item.packageName)}
         usedMs={usageMap.get(item.packageName) ?? 0}
         isWhitelisted={whitelistSet.has(item.packageName)}
+        canAddWhitelist={sundayWindowOpen}
         isQuotaLockedToday={isAppQuotaLockedToday(item.packageName)}
         onToggleWhitelist={togglePackageInWhitelist}
         onPressLimit={openLimitEditor}
@@ -505,6 +570,7 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
       isAppQuotaLockedToday,
       limitMap,
       openLimitEditor,
+      sundayWindowOpen,
       togglePackageInWhitelist,
       usageMap,
       whitelistSet,
@@ -534,8 +600,9 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
               <Text style={styles.kicker}>STUDY / WORK WHITELIST MODE</Text>
               <Text style={styles.cardTitle}>Block All Non-Essential Apps</Text>
               <Text style={styles.cardDesc}>
-                Allows only Phone, Notes, Calculator, PDF Reader, and your{' '}
-                {rules.whitelist.whitelistedPackages.length} whitelisted apps.
+                Allows your {rules.whitelist.whitelistedPackages.length}{' '}
+                whitelisted apps. Adding new apps to Whitelist is allowed only
+                on Sunday before 4:00 AM.
               </Text>
             </View>
             <Switch
@@ -555,6 +622,10 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
             <View style={styles.flexOne}>
               <Text style={styles.kicker}>COMBINED APP GROUPS</Text>
               <Text style={styles.cardTitle}>Shared Daily Bundles</Text>
+              <Text style={styles.cardDesc}>
+                Group distracting apps under one shared timer. Nothing is
+                pre-selected by default.
+              </Text>
             </View>
             <PrimaryButton
               label="+ New Bundle"
@@ -565,8 +636,7 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
 
           {rules.appGroups.length === 0 ? (
             <Text style={styles.emptyNote}>
-              No combined bundles yet (e.g., cap Instagram + YouTube + Snapchat at
-              45m total).
+              No combined bundles yet. Tap "+ New Bundle" to pick apps with icons and set a shared daily time limit.
             </Text>
           ) : (
             <View style={styles.groupList}>
@@ -587,44 +657,52 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
                       )
                     : 0;
                 const groupLocked = isGroupQuotaLockedToday(group);
+                const previewApps = group.packageNames.slice(0, 5);
+                const extraIcons = Math.max(0, group.packageNames.length - 5);
                 const includedNames = group.packageNames
                   .slice(0, 3)
                   .map(
-                    pkg => appNameMap.get(pkg) ?? pkg.split('.').pop() ?? pkg,
+                    pkg =>
+                      appMap.get(pkg)?.appName ?? pkg.split('.').pop() ?? pkg,
                   )
                   .join(', ');
-                const extraCount = Math.max(0, group.packageNames.length - 3);
+                const extraNames = Math.max(0, group.packageNames.length - 3);
                 return (
-                  <View key={group.id} style={styles.groupItemColumn}>
+                  <View
+                    key={group.id}
+                    style={[
+                      styles.groupItemCard,
+                      groupLocked && styles.groupItemCardLocked,
+                    ]}>
                     <View style={styles.groupTopRow}>
                       <View style={styles.flexOne}>
-                        <Text style={styles.groupName}>{group.name}</Text>
+                        <View style={styles.groupTitleRow}>
+                          <Text style={styles.groupName} numberOfLines={1}>
+                            {group.name}
+                          </Text>
+                          <Text
+                            style={[
+                              styles.groupStatusBadge,
+                              groupLocked
+                                ? styles.groupStatusDanger
+                                : group.enabled
+                                ? styles.groupStatusActive
+                                : styles.groupStatusPaused,
+                            ]}>
+                            {groupLocked
+                              ? 'QUOTA REACHED'
+                              : group.enabled
+                              ? 'ACTIVE'
+                              : 'PAUSED'}
+                          </Text>
+                        </View>
                         <Text style={styles.groupMeta}>
-                          {group.packageNames.length} apps •{' '}
+                          {group.packageNames.length}{' '}
+                          {group.packageNames.length === 1 ? 'app' : 'apps'} •{' '}
                           {formatDurationMs(usedMs)} /{' '}
                           {formatMinutesCompact(group.combinedDailyLimitMinutes)}{' '}
                           ({pct}%)
                         </Text>
-                        <Text style={styles.groupAppsPreview} numberOfLines={2}>
-                          Apps: {includedNames}
-                          {extraCount > 0 ? ` +${extraCount} more` : ''}
-                        </Text>
-                        {groupLocked ? (
-                          <Text style={styles.lockedTodayTag}>
-                            QUOTA REACHED • LOCKED TODAY & ANTI-UNINSTALL ARMED
-                          </Text>
-                        ) : !group.enabled ? (
-                          <Text style={styles.lockedActionText}>
-                            PAUSED •{' '}
-                            {sundayWindowOpen
-                              ? 'Editable now'
-                              : 'Locked until Sun < 4 AM'}
-                          </Text>
-                        ) : !sundayWindowOpen ? (
-                          <Text style={styles.lockedActionText}>
-                            ACTIVE • Edits locked until Sunday {'<'} 4 AM
-                          </Text>
-                        ) : null}
                       </View>
                       <Switch
                         value={group.enabled}
@@ -638,15 +716,75 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
                         }
                       />
                     </View>
+
+                    {/* Bundle App Icons Row */}
+                    <View style={styles.groupIconStrip}>
+                      {previewApps.map(pkg => {
+                        const resolved = appMap.get(pkg);
+                        const label =
+                          resolved?.appName ?? pkg.split('.').pop() ?? pkg;
+                        return (
+                          <View key={pkg} style={styles.groupIconWrap}>
+                            <AppIcon
+                              iconBase64={resolved?.iconBase64}
+                              appName={label}
+                              size={28}
+                            />
+                          </View>
+                        );
+                      })}
+                      {extraIcons > 0 && (
+                        <View style={styles.groupMoreIconsPill}>
+                          <Text style={styles.groupMoreIconsText}>
+                            +{extraIcons}
+                          </Text>
+                        </View>
+                      )}
+                      <Text style={styles.groupAppsInline} numberOfLines={1}>
+                        {includedNames}
+                        {extraNames > 0 ? ` +${extraNames}` : ''}
+                      </Text>
+                    </View>
+
+                    {/* Shared Usage Progress Bar */}
+                    <View style={styles.progressTrack}>
+                      <View
+                        style={[
+                          styles.progressFill,
+                          groupLocked && styles.progressFillDanger,
+                          getProgressBucketStyle(pct),
+                        ]}
+                      />
+                    </View>
+
+                    {groupLocked ? (
+                      <Text style={styles.lockedTodayTag}>
+                        QUOTA COMPLETE • LOCKED TODAY & ANTI-UNINSTALL ARMED
+                      </Text>
+                    ) : !sundayWindowOpen ? (
+                      <Text style={styles.lockedActionText}>
+                        Edits & removal locked until Sunday {'<'} 4:00 AM
+                      </Text>
+                    ) : null}
+
                     <View style={styles.groupActionsRow}>
-                      <Pressable onPress={() => openEditGroupModal(group)}>
+                      <Pressable
+                        onPress={() => openEditGroupModal(group)}
+                        style={styles.groupActionPill}>
                         <Text style={styles.editLink}>
                           {sundayWindowOpen && !groupLocked
                             ? 'Edit Bundle'
-                            : 'Inspect Bundle'}
+                            : 'View Bundle'}
                         </Text>
                       </Pressable>
-                      <Pressable onPress={() => removeAppGroup(group)}>
+                      <Pressable
+                        onPress={() => removeAppGroup(group)}
+                        style={[
+                          styles.groupActionPill,
+                          !groupLocked &&
+                            sundayWindowOpen &&
+                            styles.groupActionPillDanger,
+                        ]}>
                         <Text
                           style={
                             groupLocked || !sundayWindowOpen
@@ -657,7 +795,7 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
                             ? 'Quota Locked'
                             : !sundayWindowOpen
                             ? 'Sun < 4 AM Only'
-                            : 'Remove'}
+                            : 'Remove Bundle'}
                         </Text>
                       </Pressable>
                     </View>
@@ -714,7 +852,7 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
       </View>
     ),
     [
-      appNameMap,
+      appMap,
       filterMode,
       filteredApps.length,
       isGroupQuotaLockedToday,
@@ -851,6 +989,79 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
         </View>
       </Modal>
 
+      {/* First-Time App Limit Sunday < 4 AM Warning Screen */}
+      <Modal
+        visible={firstTimeLimitConfirm != null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          if (firstTimeLimitConfirm) {
+            setEditingApp(firstTimeLimitConfirm.app);
+            setLimitInput(String(firstTimeLimitConfirm.minutes));
+          }
+          setFirstTimeLimitConfirm(null);
+        }}>
+        <View style={styles.modalBackdrop}>
+          <GlassCard variant="elevated" style={styles.noticeModalCard}>
+            <Text style={styles.noticeLockBadge}>🔒 WEEKLY RULE LOCK NOTICE</Text>
+            <Text style={styles.modalTitle}>
+              Time Change Allowed Only Sunday Before 4:00 AM
+            </Text>
+            {firstTimeLimitConfirm && (
+              <>
+                <View style={styles.noticeAppSummaryRow}>
+                  <AppIcon
+                    iconBase64={firstTimeLimitConfirm.app.iconBase64}
+                    appName={firstTimeLimitConfirm.app.appName}
+                    size={40}
+                  />
+                  <View style={styles.flexOne}>
+                    <Text style={styles.appName}>
+                      {firstTimeLimitConfirm.app.appName}
+                    </Text>
+                    <Text style={styles.noticeSummaryHighlight}>
+                      Daily Limit: {firstTimeLimitConfirm.minutes} minutes / day
+                    </Text>
+                  </View>
+                </View>
+
+                <Text style={styles.noticeBodyText}>
+                  Once you set this limit, you can change or remove the time ONLY on Sunday morning before 4:00 AM (00:00–03:59 AM).
+                </Text>
+                <Text style={styles.noticeSubBodyText}>
+                  When a daily limit finishes today, Anti-Uninstall Guard also locks uninstall and settings removal until Sunday before 4:00 AM. ({sundayCountdownLabel})
+                </Text>
+
+                <View style={styles.modalActions}>
+                  <PrimaryButton
+                    label="Change Time"
+                    compact
+                    variant="secondary"
+                    onPress={() => {
+                      const pending = firstTimeLimitConfirm;
+                      setFirstTimeLimitConfirm(null);
+                      setEditingApp(pending.app);
+                      setLimitInput(String(pending.minutes));
+                    }}
+                    style={styles.flexOne}
+                  />
+                  <PrimaryButton
+                    label="Confirm & Lock Limit"
+                    compact
+                    onPress={async () => {
+                      const pending = firstTimeLimitConfirm;
+                      setFirstTimeLimitConfirm(null);
+                      await commitSaveAppLimit(pending.app, pending.minutes);
+                    }}
+                    style={styles.flexOne}
+                  />
+                </View>
+              </>
+            )}
+          </GlassCard>
+        </View>
+      </Modal>
+
       {/* Combined App Group Modal */}
       <Modal
         visible={groupModalOpen}
@@ -863,11 +1074,25 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
         }}>
         <View style={styles.modalBackdrop}>
           <GlassCard variant="elevated" style={styles.groupModalCard}>
-            <Text style={styles.modalTitle}>
-              {editingGroup
-                ? `Edit ${editingGroup.name}`
-                : 'Create Combined App Bundle'}
-            </Text>
+            <View style={styles.rowBetween}>
+              <View style={styles.flexOne}>
+                <Text style={styles.kicker}>SHARED DAILY BUNDLE</Text>
+                <Text style={styles.modalTitle}>
+                  {editingGroup
+                    ? `Edit ${editingGroup.name}`
+                    : 'Create Combined App Bundle'}
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => {
+                  setGroupModalOpen(false);
+                  setEditingGroupId(null);
+                  setGroupSearch('');
+                }}
+                style={styles.modalClosePill}>
+                <Text style={styles.modalCloseText}>✕ Close</Text>
+              </Pressable>
+            </View>
             {isEditingGroupQuotaLocked && editingGroup && (
               <Text style={styles.lockedTodayBanner}>
                 Shared {editingGroup.combinedDailyLimitMinutes}m quota reached
@@ -880,13 +1105,15 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
                 {sundayCountdownLabel}).
               </Text>
             )}
+            <Text style={styles.inputLabel}>Bundle Name</Text>
             <TextInput
               value={groupName}
               onChangeText={setGroupName}
-              placeholder="Bundle Name"
+              placeholder="e.g. Social Media Bundle"
               placeholderTextColor={COLORS.textMuted}
               style={styles.searchInput}
             />
+            <Text style={styles.inputLabel}>Combined Daily Time Limit</Text>
             <View style={styles.presetRow}>
               {GROUP_CAP_PRESETS.map(mins => (
                 <Pressable
@@ -911,24 +1138,35 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
               value={groupMinutes}
               onChangeText={setGroupMinutes}
               keyboardType="number-pad"
-              placeholder="Combined Daily Minutes"
+              placeholder="Custom daily minutes (e.g. 45)"
               placeholderTextColor={COLORS.textMuted}
               style={styles.searchInput}
             />
             <TextInput
               value={groupSearch}
               onChangeText={setGroupSearch}
-              placeholder="Search any installed app..."
+              placeholder="Search apps by name or package..."
               placeholderTextColor={COLORS.textMuted}
               style={styles.searchInput}
             />
-            <Text style={styles.inputLabel}>
-              Select Apps ({groupSelectedPkgs.length} selected of{' '}
-              {installedApps.length})
-            </Text>
-            <ScrollView style={styles.modalAppScroll}>
+            <View style={styles.selectionSummaryRow}>
+              <Text style={styles.inputLabel}>
+                Pick Apps ({groupSelectedPkgs.length} selected)
+              </Text>
+              {groupSelectedPkgs.length > 0 && (
+                <Pressable
+                  onPress={() => setGroupSelectedPkgs([])}
+                  style={styles.clearSelectionChip}>
+                  <Text style={styles.clearSelectionText}>Clear All</Text>
+                </Pressable>
+              )}
+            </View>
+            <ScrollView
+              style={styles.modalAppScroll}
+              keyboardShouldPersistTaps="handled">
               {filteredGroupApps.map(app => {
                 const selected = groupSelectedPkgs.includes(app.packageName);
+                const appUsedToday = usageMap.get(app.packageName) ?? 0;
                 return (
                   <Pressable
                     key={app.packageName}
@@ -937,16 +1175,32 @@ export const AppLimitsScreen: React.FC = React.memo(() => {
                       styles.modalAppItem,
                       selected && styles.modalAppItemSelected,
                     ]}>
-                    <Text style={styles.appName} numberOfLines={1}>
-                      {app.appName}
-                    </Text>
-                    <Text
+                    <AppIcon
+                      iconBase64={app.iconBase64}
+                      appName={app.appName}
+                      size={36}
+                    />
+                    <View style={styles.modalAppInfo}>
+                      <Text style={styles.appName} numberOfLines={1}>
+                        {app.appName}
+                      </Text>
+                      <Text style={styles.appMeta} numberOfLines={1}>
+                        Today: {formatDurationMs(appUsedToday)} • {app.category}
+                      </Text>
+                    </View>
+                    <View
                       style={[
-                        styles.modalSelectLabel,
-                        selected && styles.modalSelectLabelActive,
+                        styles.modalSelectPill,
+                        selected && styles.modalSelectPillActive,
                       ]}>
-                      {selected ? 'Selected' : 'Tap'}
-                    </Text>
+                      <Text
+                        style={[
+                          styles.modalSelectLabel,
+                          selected && styles.modalSelectLabelActive,
+                        ]}>
+                        {selected ? '✓ Added' : '+ Select'}
+                      </Text>
+                    </View>
                   </Pressable>
                 );
               })}
@@ -1048,29 +1302,124 @@ const styles = StyleSheet.create({
     marginTop: SPACING.md,
     gap: SPACING.sm,
   },
-  groupItemColumn: {
+  groupItemCard: {
     backgroundColor: COLORS.surfaceElevated,
     borderRadius: RADII.md,
+    borderWidth: 1,
+    borderColor: COLORS.border,
     padding: SPACING.md,
     gap: SPACING.sm,
+  },
+  groupItemCardLocked: {
+    borderColor: COLORS.danger,
   },
   groupTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: SPACING.md,
   },
-  groupAppsPreview: {
-    color: COLORS.textMuted,
-    fontSize: 11,
-    marginTop: 2,
+  groupTitleRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 8,
   },
+  groupStatusBadge: {
+    fontSize: 9,
+    fontWeight: '800',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: RADII.pill,
+    overflow: 'hidden',
+  },
+  groupStatusActive: {
+    color: COLORS.primary,
+    backgroundColor: COLORS.primaryMuted,
+  },
+  groupStatusPaused: {
+    color: COLORS.textSecondary,
+    backgroundColor: COLORS.surface,
+  },
+  groupStatusDanger: {
+    color: COLORS.danger,
+    backgroundColor: COLORS.dangerMuted,
+  },
+  groupIconStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  groupIconWrap: {
+    borderRadius: RADII.sm,
+    overflow: 'hidden',
+  },
+  groupMoreIconsPill: {
+    height: 28,
+    minWidth: 28,
+    paddingHorizontal: 6,
+    borderRadius: RADII.sm,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  groupMoreIconsText: {
+    color: COLORS.textSecondary,
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  groupAppsInline: {
+    flex: 1,
+    color: COLORS.textSecondary,
+    fontSize: 11,
+    marginLeft: 2,
+  },
+  progressTrack: {
+    height: 6,
+    borderRadius: RADII.pill,
+    backgroundColor: COLORS.background,
+    overflow: 'hidden',
+  },
+  progressFill: {
+    height: 6,
+    borderRadius: RADII.pill,
+    backgroundColor: COLORS.primary,
+  },
+  progressFillDanger: {
+    backgroundColor: COLORS.danger,
+  },
+  pct0: { width: '0%' },
+  pct10: { width: '10%' },
+  pct20: { width: '20%' },
+  pct30: { width: '30%' },
+  pct40: { width: '40%' },
+  pct50: { width: '50%' },
+  pct60: { width: '60%' },
+  pct70: { width: '70%' },
+  pct80: { width: '80%' },
+  pct90: { width: '90%' },
+  pct100: { width: '100%' },
   groupActionsRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: SPACING.sm,
     borderTopWidth: 1,
     borderTopColor: COLORS.borderSubtle,
     paddingTop: SPACING.xs,
+  },
+  groupActionPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADII.pill,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  groupActionPillDanger: {
+    borderColor: COLORS.danger,
+    backgroundColor: COLORS.dangerMuted,
   },
   editLink: {
     color: COLORS.primary,
@@ -1183,6 +1532,11 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.primaryMuted,
     borderColor: COLORS.primary,
   },
+  miniBadgeLocked: {
+    backgroundColor: COLORS.surface,
+    borderColor: COLORS.borderSubtle,
+    opacity: 0.75,
+  },
   miniBadgeText: {
     color: COLORS.textSecondary,
     fontSize: 11,
@@ -1190,6 +1544,9 @@ const styles = StyleSheet.create({
   },
   miniBadgeTextWhitelisted: {
     color: COLORS.primary,
+  },
+  miniBadgeTextLocked: {
+    color: COLORS.textMuted,
   },
   modalBackdrop: {
     flex: 1,
@@ -1202,7 +1559,78 @@ const styles = StyleSheet.create({
   },
   groupModalCard: {
     gap: SPACING.sm,
-    maxHeight: '85%',
+    maxHeight: '88%',
+  },
+  noticeModalCard: {
+    gap: SPACING.md,
+    borderWidth: 1,
+    borderColor: COLORS.danger,
+  },
+  noticeLockBadge: {
+    alignSelf: 'flex-start',
+    color: COLORS.danger,
+    backgroundColor: COLORS.dangerMuted,
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.8,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: RADII.pill,
+    overflow: 'hidden',
+  },
+  noticeAppSummaryRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.md,
+    backgroundColor: COLORS.surfaceElevated,
+    borderRadius: RADII.md,
+    padding: SPACING.md,
+  },
+  noticeSummaryHighlight: {
+    color: COLORS.primary,
+    fontSize: 13,
+    fontWeight: '700',
+    marginTop: 2,
+  },
+  noticeBodyText: {
+    color: COLORS.textPrimary,
+    fontSize: 14,
+    lineHeight: 20,
+    fontWeight: '600',
+  },
+  noticeSubBodyText: {
+    color: COLORS.textSecondary,
+    fontSize: 12,
+    lineHeight: 18,
+  },
+  modalClosePill: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: RADII.pill,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  modalCloseText: {
+    color: COLORS.textSecondary,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  selectionSummaryRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  clearSelectionChip: {
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: RADII.pill,
+    backgroundColor: COLORS.dangerMuted,
+  },
+  clearSelectionText: {
+    color: COLORS.danger,
+    fontSize: 11,
+    fontWeight: '700',
   },
   modalTitle: {
     color: COLORS.textPrimary,
@@ -1225,28 +1653,46 @@ const styles = StyleSheet.create({
     marginTop: SPACING.xs,
   },
   modalAppScroll: {
-    maxHeight: 240,
+    maxHeight: 260,
   },
   modalAppItem: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
+    gap: SPACING.sm,
     paddingVertical: 10,
     paddingHorizontal: SPACING.md,
-    borderRadius: RADII.sm,
+    borderRadius: RADII.md,
     borderWidth: 1,
     borderColor: COLORS.borderSubtle,
-    marginBottom: 6,
+    backgroundColor: COLORS.surface,
+    marginBottom: 8,
   },
   modalAppItemSelected: {
     borderColor: COLORS.primary,
     backgroundColor: COLORS.primaryMuted,
   },
+  modalAppInfo: {
+    flex: 1,
+  },
+  modalSelectPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADII.pill,
+    backgroundColor: COLORS.surfaceElevated,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  modalSelectPillActive: {
+    backgroundColor: COLORS.primary,
+    borderColor: COLORS.primary,
+  },
   modalSelectLabel: {
-    color: COLORS.textMuted,
+    color: COLORS.textSecondary,
+    fontSize: 11,
     fontWeight: '700',
   },
   modalSelectLabelActive: {
-    color: COLORS.primary,
+    color: COLORS.background,
+    fontWeight: '800',
   },
 });

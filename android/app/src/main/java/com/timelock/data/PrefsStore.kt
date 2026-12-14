@@ -441,15 +441,17 @@ class PrefsStore(context: Context) {
     }
 
     fun hasAnyConfiguredRules(): Boolean {
-        if (prefs.getBoolean(KEY_BEDTIME_CONFIGURED, false) ||
+        val scheduleLock = prefs.getBoolean(KEY_BEDTIME_CONFIGURED, false) ||
             prefs.getBoolean(KEY_BEDTIME_TIMES_CONFIGURED, false) ||
             prefs.getBoolean(KEY_REELS_CONFIGURED, false) ||
             prefs.getBoolean(KEY_SHORTS_CONFIGURED, false) ||
             prefs.getBoolean(KEY_SPOTLIGHT_CONFIGURED, false) ||
             prefs.getBoolean(KEY_GOAL_CONFIGURED, false)
-        ) {
+        if (scheduleLock) {
             return true
         }
+        val cf = runCatching { JSONObject(getContentFilterJson()) }.getOrNull()
+        if (cf?.optBoolean("browserBlockerEnabled", false) == true) return true
         val limits = runCatching { JSONArray(getAppLimitsJson()) }.getOrNull()
         if (limits != null && limits.length() > 0) return true
         val groups = runCatching { JSONArray(getAppGroupsJson()) }.getOrNull()
@@ -860,6 +862,38 @@ class PrefsStore(context: Context) {
             return "Daily Study Goal is locked — updates are only permitted on Sunday before 4:00 AM."
         }
 
+        // 7. Whitelist additions (adding any app to whitelist is permitted ONLY on Sunday before 4:00 AM)
+        if (prefs.contains(KEY_RULES_BUNDLE_JSON)) {
+            val curWhitelistPkgs = jsonArrayStringSet(
+                current.optJSONObject("whitelist")?.optJSONArray("whitelistedPackages")
+            )
+            val incWhitelistPkgs = jsonArrayStringSet(
+                incoming.optJSONObject("whitelist")?.optJSONArray("whitelistedPackages")
+            )
+            if ((incWhitelistPkgs - curWhitelistPkgs).isNotEmpty()) {
+                return "Adding apps to Whitelist is permitted only on Sunday before 4:00 AM."
+            }
+        }
+
+        // 8. Website & URL blocking: adding domains/keywords is allowed anytime; removing or disabling is ONLY Sunday before 4:00 AM
+        if (curFilter != null && incFilter != null && prefs.contains(KEY_RULES_BUNDLE_JSON)) {
+            if (curFilter.optBoolean("browserBlockerEnabled", false) &&
+                !incFilter.optBoolean("browserBlockerEnabled", false)
+            ) {
+                return "Turning off Website Blocking is permitted only on Sunday before 4:00 AM."
+            }
+            val curDomains = jsonArrayStringSet(curFilter.optJSONArray("blockedDomains"))
+            val incDomains = jsonArrayStringSet(incFilter.optJSONArray("blockedDomains"))
+            if ((curDomains - incDomains).isNotEmpty()) {
+                return "Removing blocked websites is permitted only on Sunday before 4:00 AM."
+            }
+            val curBlockedKw = jsonArrayStringSet(curFilter.optJSONArray("blockedKeywords"))
+            val incBlockedKw = jsonArrayStringSet(incFilter.optJSONArray("blockedKeywords"))
+            if ((curBlockedKw - incBlockedKw).isNotEmpty()) {
+                return "Removing blocked URL keywords is permitted only on Sunday before 4:00 AM."
+            }
+        }
+
         return null
     }
 
@@ -875,19 +909,20 @@ class PrefsStore(context: Context) {
         val incFilter = incoming.optJSONObject("contentFilter")
         if (incFilter != null) {
             val shortMap = listOf(
-                Triple(KEY_REELS_CONFIGURED, "blockReels", "reelsLimitMinutes"),
-                Triple(KEY_SHORTS_CONFIGURED, "blockShorts", "shortsLimitMinutes"),
-                Triple(KEY_SPOTLIGHT_CONFIGURED, "blockSpotlight", "spotlightLimitMinutes")
+                ShortConfigKeys(KEY_REELS_CONFIGURED, "blockReels", "reelsLimitMinutes", "reelsRuleCommitted"),
+                ShortConfigKeys(KEY_SHORTS_CONFIGURED, "blockShorts", "shortsLimitMinutes", "shortsRuleCommitted"),
+                ShortConfigKeys(KEY_SPOTLIGHT_CONFIGURED, "blockSpotlight", "spotlightLimitMinutes", "spotlightRuleCommitted")
             )
-            for ((prefKey, enabledKey, limitKey) in shortMap) {
-                val incEnabled = incFilter.optBoolean(enabledKey, true)
-                val incLimit = incFilter.optInt(limitKey, 0)
-                val curEnabled = curFilter?.optBoolean(enabledKey, true) ?: true
-                val curLimit = curFilter?.optInt(limitKey, 0) ?: 0
-                if (sundayOpen && incEnabled && incLimit == 0) {
-                    editor.putBoolean(prefKey, false)
-                } else if (incLimit > 0 || !incEnabled || incLimit != curLimit || incEnabled != curEnabled) {
-                    editor.putBoolean(prefKey, true)
+            for (cfg in shortMap) {
+                val incEnabled = incFilter.optBoolean(cfg.enabledKey, true)
+                val incLimit = incFilter.optInt(cfg.limitKey, 0)
+                val incCommitted = incFilter.optBoolean(cfg.committedKey, false)
+                val curEnabled = curFilter?.optBoolean(cfg.enabledKey, true) ?: true
+                val curLimit = curFilter?.optInt(cfg.limitKey, 0) ?: 0
+                if (sundayOpen && incEnabled && incLimit == 0 && !incCommitted) {
+                    editor.putBoolean(cfg.prefKey, false)
+                } else if (incCommitted || incLimit > 0 || !incEnabled || incLimit != curLimit || incEnabled != curEnabled) {
+                    editor.putBoolean(cfg.prefKey, true)
                 }
             }
         }
@@ -984,6 +1019,28 @@ class PrefsStore(context: Context) {
                 if (curFilter.optBoolean(flag, false) && !incFilter.optBoolean(flag, false)) {
                     return "Cannot disable $flag while Strict Mode is active"
                 }
+            }
+            val curDomains = jsonArrayStringSet(curFilter.optJSONArray("blockedDomains"))
+            val incDomains = jsonArrayStringSet(incFilter.optJSONArray("blockedDomains"))
+            if ((curDomains - incDomains).isNotEmpty()) {
+                return "Cannot remove blocked websites while Strict Mode is active"
+            }
+            val curBlockedKw = jsonArrayStringSet(curFilter.optJSONArray("blockedKeywords"))
+            val incBlockedKw = jsonArrayStringSet(incFilter.optJSONArray("blockedKeywords"))
+            if ((curBlockedKw - incBlockedKw).isNotEmpty()) {
+                return "Cannot remove blocked URL keywords while Strict Mode is active"
+            }
+        }
+
+        if (prefs.contains(KEY_RULES_BUNDLE_JSON)) {
+            val curWhitelistPkgs = jsonArrayStringSet(
+                current.optJSONObject("whitelist")?.optJSONArray("whitelistedPackages")
+            )
+            val incWhitelistPkgs = jsonArrayStringSet(
+                incoming.optJSONObject("whitelist")?.optJSONArray("whitelistedPackages")
+            )
+            if ((incWhitelistPkgs - curWhitelistPkgs).isNotEmpty()) {
+                return "Cannot add apps to Whitelist while Strict Mode is active"
             }
         }
 
@@ -1105,6 +1162,13 @@ class PrefsStore(context: Context) {
         val limitKey: String,
         val usedSeconds: Int,
         val label: String
+    )
+
+    private data class ShortConfigKeys(
+        val prefKey: String,
+        val enabledKey: String,
+        val limitKey: String,
+        val committedKey: String
     )
 
     private fun defaultRulesJson(): String {

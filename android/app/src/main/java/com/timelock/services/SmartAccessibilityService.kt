@@ -513,6 +513,9 @@ class SmartAccessibilityService : AccessibilityService() {
                 break
             }
         }
+        if (urlBarNode == null) {
+            urlBarNode = findUrlBarNodeFallback(root)
+        }
 
         // Wait until user submits URL (not actively editing the omnibox)
         if (urlBarNode == null || urlBarNode.isFocused) return
@@ -813,6 +816,29 @@ class SmartAccessibilityService : AccessibilityService() {
         return terms.any { term -> term.isNotEmpty() && haystackLower.contains(term) }
     }
 
+    private fun findUrlBarNodeFallback(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val stack = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        stack.add(root to 0)
+        var inspected = 0
+        while (stack.isNotEmpty() && inspected < 45) {
+            val (node, depth) = stack.removeFirst()
+            inspected++
+            val viewId = node.viewIdResourceName?.lowercase(Locale.US).orEmpty()
+            val text = node.text?.toString()?.trim().orEmpty()
+            if ((viewId.contains("url") || viewId.contains("address") || viewId.contains("omnibar") || viewId.contains("location_bar")) &&
+                text.isNotEmpty() && !text.contains(' ') && text.contains('.')
+            ) {
+                return node
+            }
+            if (depth < 6) {
+                for (i in 0 until node.childCount) {
+                    node.getChild(i)?.let { stack.add(it to depth + 1) }
+                }
+            }
+        }
+        return null
+    }
+
     private fun reloadConfig() {
         val obj = runCatching { JSONObject(prefsStore.getContentFilterJson()) }.getOrNull()
         if (obj != null) {
@@ -887,15 +913,33 @@ class SmartAccessibilityService : AccessibilityService() {
 
         private val BROWSER_URL_IDS = mapOf(
             "com.android.chrome" to listOf("com.android.chrome:id/url_bar"),
+            "com.chrome.beta" to listOf("com.chrome.beta:id/url_bar"),
+            "com.chrome.dev" to listOf("com.chrome.dev:id/url_bar"),
             "com.brave.browser" to listOf("com.brave.browser:id/url_bar"),
             "com.microsoft.emmx" to listOf("com.microsoft.emmx:id/url_bar"),
+            "com.kiwibrowser.browser" to listOf("com.kiwibrowser.browser:id/url_bar"),
+            "com.vivaldi.browser" to listOf("com.vivaldi.browser:id/url_bar"),
             "org.mozilla.firefox" to listOf(
                 "org.mozilla.firefox:id/mozac_browser_toolbar_url_view",
                 "org.mozilla.firefox:id/url_bar_title"
             ),
             "com.opera.browser" to listOf("com.opera.browser:id/url_field"),
             "com.duckduckgo.mobile.android" to listOf("com.duckduckgo.mobile.android:id/omnibarTextInput"),
-            "com.sec.android.app.sbrowser" to listOf("com.sec.android.app.sbrowser:id/location_bar_edit_text")
+            "com.sec.android.app.sbrowser" to listOf("com.sec.android.app.sbrowser:id/location_bar_edit_text"),
+            "com.mi.globalbrowser" to listOf(
+                "com.mi.globalbrowser:id/url",
+                "com.mi.globalbrowser:id/search_hint",
+                "com.mi.globalbrowser:id/address_bar"
+            ),
+            "com.android.browser" to listOf(
+                "com.android.browser:id/url",
+                "com.android.browser:id/search_hint",
+                "com.android.browser:id/address_bar"
+            ),
+            "com.heytap.browser" to listOf(
+                "com.heytap.browser:id/url_bar",
+                "com.heytap.browser:id/search_url_text"
+            )
         )
 
         private val MULTI_WINDOW_MONITORED_PACKAGES = setOf(
